@@ -36,6 +36,114 @@ async function playback(source, path) {
 
 const cases = [
     {
+        name: 'recovers a backup during the same ad break',
+        only: 'video-swap-new',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`OPT_BACKUP_PLAYER_TYPES = ['embed']; graphQLResponse = {status: 503, body: '{}'};`);
+            fixture(worker, mediaUrl, adMedia);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            worker.run(`graphQLResponse = {status: 200, body: JSON.stringify({data: {
+                streamPlaybackAccessToken: {signature: 'retry', value: 'retry'}
+            }})};`);
+            fixture(worker, `${masterUrl}&sig=retry&token=retry`, masterPlaylist(host + '/backup.m3u8'));
+            fixture(worker, host + '/backup.m3u8', plainMedia.replace('live.ts', 'backup.ts'));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest').length"), 1,
+                'failed backups have a cooldown rather than being probed on every playlist');
+            worker.run('advance(5000)');
+            const recovered = await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.match(await recovered.text(), /backup\.ts/, 'a recovered backup is used without waiting for the break to end');
+        },
+    },
+    {
+        name: 'does not strip live segments because of an ad marker alone',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`if (typeof BackupPlayerTypes !== 'undefined') BackupPlayerTypes = [];
+                if (typeof OPT_BACKUP_PLAYER_TYPES !== 'undefined') OPT_BACKUP_PLAYER_TYPES = [];`);
+            fixture(worker, mediaUrl, adMedia);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), false,
+                'live video keeps buffering recovery enabled even with retained ad metadata');
+        },
+    },
+    {
+        name: 'blocks relative ad segments and releases URLs that become live',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`if (typeof BackupPlayerTypes !== 'undefined') BackupPlayerTypes = [];
+                if (typeof OPT_BACKUP_PLAYER_TYPES !== 'undefined') OPT_BACKUP_PLAYER_TYPES = [];`);
+            const segment = host + '/changing.ts';
+            fixture(worker, segment, 'real segment bytes');
+            const advert = adMedia.replace('#EXTINF:1,live\n' + host + '/live.ts',
+                '#EXTINF:1,Amazon\n#EXT-X-PROGRAM-DATE-TIME:2026-12-06T00:00:00Z\n./changing.ts');
+            fixture(worker, mediaUrl, advert);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            const blocked = await worker.run(`fetch(${json(segment)})`);
+            assert.notEqual(await blocked.text(), 'real segment bytes', 'absolute fetch of a relative ad URI is blocked');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), true);
+            const banner = worker.evaluate("workerMessages.filter(m => m.key === 'UpdateAdBlockBanner' || m.key === 'UboUpdateAdBanner').at(-1)");
+            assert.equal(banner.hasAds, true, 'stripping without a backup still displays the waiting banner');
+            fixture(worker, mediaUrl, plainMedia.replace(host + '/live.ts', './changing.ts'));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            const live = await worker.run(`fetch(${json(segment)})`);
+            assert.equal(await live.text(), 'real segment bytes', 'a clean playlist releases the old ad cache entry');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), false);
+        },
+    },
+    {
+        name: 'releases an absolute ad URL when the playlist becomes live',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`if (typeof BackupPlayerTypes !== 'undefined') BackupPlayerTypes = [];
+                if (typeof OPT_BACKUP_PLAYER_TYPES !== 'undefined') OPT_BACKUP_PLAYER_TYPES = [];`);
+            const segment = host + '/live.ts';
+            fixture(worker, segment, 'live video bytes');
+            fixture(worker, mediaUrl, adMedia.replace('#EXTINF:1,live', '#EXTINF:1,Amazon'));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.notEqual(await (await worker.run(`fetch(${json(segment)})`)).text(), 'live video bytes');
+            fixture(worker, mediaUrl, plainMedia);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(await (await worker.run(`fetch(${json(segment)})`)).text(), 'live video bytes',
+                'a clean playlist releases a previously blocked URL before its cache TTL');
+        },
+    },
+    {
+        name: 'reports waiting when ad segments are blocked without a backup',
+        only: 'video-swap-new',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run('OPT_BACKUP_PLAYER_TYPES = [];');
+            fixture(worker, mediaUrl, adMedia.replace('#EXTINF:1,live', '#EXTINF:1,Amazon'));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            const banner = worker.evaluate("workerMessages.filter(m => m.key === 'UboUpdateAdBanner').at(-1)");
+            assert.equal(banner.hasAds, true, 'the banner remains visible while playback waits');
+            assert.equal(banner.isStrippingAdSegments, true, 'the banner explains the wait');
+        },
+    },
+    {
+        name: 'expires cached ad segments even when no more ad playlists arrive',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            const segment = host + '/expired.ts';
+            fixture(worker, segment, 'fresh segment bytes');
+            worker.run(`AdSegmentCache.set(${json(segment)}, Date.now()); advance(120001);`);
+            const response = await worker.run(`fetch(${json(segment)})`);
+            assert.equal(await response.text(), 'fresh segment bytes', 'expired cache entries cannot blank later playback');
+        },
+    },
+    {
+        name: 'preserves the active version when an older script skips installation',
+        async run(source, path) {
+            const page = loadScript('', 'empty.js');
+            page.run('window.twitchAdSolutionsVersion = 1000;');
+            page.run(source, path);
+            assert.equal(page.run('window.twitchAdSolutionsVersion'), 1000,
+                'skipping an older script must not let another older blocker replace the active one');
+        },
+    },
+    {
         name: 'returns or rejects every playlist fetch',
         legacy: true,
         async run(source, path) {

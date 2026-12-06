@@ -17,7 +17,14 @@ The cause remains unresolved in [upstream issue #477](https://github.com/pixeltr
 
 ## The player shows a loading wheel for a long time
 
-The `Blocking ads (stripping)` banner means stripping is active and a backup stream is unavailable. See [upstream issue #474](https://github.com/pixeltris/TwitchAdSolutions/issues/474) for the reported behavior.
+The **Ads blocked - waiting for ad-free video** banner means the script is suppressing
+ad segments. Older versions call this `Blocking ads (stripping)`. The video can remain
+black or show a loading wheel for the whole ad break if Twitch supplies no playable
+ad-free copy. The script keeps ads blocked and resumes when playable video returns.
+
+Update the script and reload Twitch if it remains stuck after the break. The current
+scripts release cached ad URLs when they become live again; video-swap-new also retries
+failed backups during the same break after a five-second cooldown.
 
 ## Mobile Twitch is unsupported
 

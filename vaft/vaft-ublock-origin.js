@@ -2,10 +2,9 @@ twitch-videoad.js text/javascript
 (function() {
     'use strict';
     if ( /(^|\.)twitch\.tv$/.test(document.location.hostname) === false ) { return; }
-    const ourTwitchAdSolutionsVersion = 26;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 28;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
-        window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
@@ -339,6 +338,9 @@ twitch-videoad.js text/javascript
         const realFetch = fetch;
         fetch = async function(url, options) {
             if (typeof url === 'string') {
+                url = url.trimEnd();
+                const cachedAdTime = AdSegmentCache.get(url);
+                if (cachedAdTime !== undefined && cachedAdTime < Date.now() - 120000) AdSegmentCache.delete(url);
                 if (AdSegmentCache.has(url)) {
                     return new Promise(function(resolve, reject) {
                         const send = function() {
@@ -351,7 +353,6 @@ twitch-videoad.js text/javascript
                         send();
                     });
                 }
-                url = url.trimEnd();
                 const isMasterPlaylist = url.includes('/channel/hls/') && !url.includes('picture-by-picture');
                 if (!isMasterPlaylist && (StreamInfosByUrl[url] || url.split(/[?#]/, 1)[0].endsWith('.m3u8'))) {
                     const response = await realFetch(url, options);
@@ -487,8 +488,9 @@ twitch-videoad.js text/javascript
         }
         return newServerTime ? encodingsM3u8.replace(new RegExp('(SERVER-TIME=")[0-9.]+"'), `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
     }
-    function stripAdSegments(textStr, stripAllSegments, streamInfo) {
+    function stripAdSegments(textStr, stripAllSegments, streamInfo, baseUrl) {
         let hasStrippedAdSegments = false;
+        const hasAdMetadata = textStr.includes(AdSignifier);
         const lines = textStr.replaceAll('\r', '').split('\n');
         const newAdUrl = 'https://twitch.tv';
         for (let i = 0; i < lines.length; i++) {
@@ -498,26 +500,33 @@ twitch-videoad.js text/javascript
                 .replaceAll(/(X-TV-TWITCH-AD-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
                 .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
             lines[i] = line;
-            if (i < lines.length - 1 && line.startsWith('#EXTINF') && (!line.includes(',live') || stripAllSegments || AllSegmentsAreAdSegments)) {
-                const segmentUrl = lines[i + 1];
-                if (!AdSegmentCache.has(segmentUrl)) {
-                    streamInfo.NumStrippedAdSegments++;
+            if (line.startsWith('#EXTINF')) {
+                // Tags may appear between EXTINF and its URI. Cache the URL the player actually fetches.
+                let segmentIndex = i + 1;
+                while (segmentIndex < lines.length && lines[segmentIndex].startsWith('#') &&
+                    !lines[segmentIndex].startsWith('#EXTINF')) segmentIndex++;
+                const uri = lines[segmentIndex];
+                const segmentUrl = uri && !uri.startsWith('#') ? resolvePlaylistUri(uri, baseUrl) : null;
+                if (!segmentUrl) continue;
+                if (stripAllSegments || AllSegmentsAreAdSegments || (hasAdMetadata && !line.includes(',live'))) {
+                    if (!AdSegmentCache.has(segmentUrl)) streamInfo.NumStrippedAdSegments++;
+                    AdSegmentCache.set(segmentUrl, Date.now());
+                    hasStrippedAdSegments = true;
+                } else {
+                    // The same URL can become live again as the playlist window advances.
+                    AdSegmentCache.delete(segmentUrl);
                 }
-                AdSegmentCache.set(segmentUrl, Date.now());
-                hasStrippedAdSegments = true;
-            }
-            if (line.includes(AdSignifier)) {
-                hasStrippedAdSegments = true;
             }
         }
-        if (hasStrippedAdSegments) {
+        if (hasStrippedAdSegments || hasAdMetadata) {
             for (let i = 0; i < lines.length; i++) {
                 // No low latency during ads (otherwise it's possible for the player to prefetch and display ad segments)
                 if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:')) {
                     lines[i] = '';
                 }
             }
-        } else {
+        }
+        if (!hasStrippedAdSegments) {
             streamInfo.NumStrippedAdSegments = 0;
         }
         streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
@@ -692,7 +701,7 @@ twitch-videoad.js text/javascript
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
             const stripHevc = isHevc && streamInfo.ModifiedM3U8;
             if (IsAdStrippingEnabled || stripHevc) {
-                textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+                textStr = stripAdSegments(textStr, stripHevc, streamInfo, url);
             }
         } else if (streamInfo.IsShowingAd) {
             console.log('Finished blocking ads');
@@ -712,6 +721,9 @@ twitch-videoad.js text/javascript
                     key: 'PauseResumePlayer'
                 });
             }
+        }
+        if (!haveAdTags && IsAdStrippingEnabled) {
+            textStr = stripAdSegments(textStr, false, streamInfo, url);
         }
         postMessage({
             key: 'UpdateAdBlockBanner',
@@ -902,7 +914,9 @@ twitch-videoad.js text/javascript
             }
             if (adBlockDiv != null) {
                 isActivelyStrippingAds = data.isStrippingAdSegments;
-                adBlockDiv.P.textContent = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '');// + (data.numStrippedAdSegments > 0 ? ` (${data.numStrippedAdSegments})` : '');
+                adBlockDiv.P.textContent = data.isStrippingAdSegments
+                    ? 'Ads blocked - waiting for ad-free video'
+                    : 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads';
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
             }
         }

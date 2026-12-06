@@ -31,7 +31,8 @@ instead.
 
 - **Same quality where possible.** The embedded and pop-out copies come at full quality. If only
   the autoplay copy is clean, you'll watch at 360p until the break ends.
-- **No clean copy?** The ad is removed, so the stream may pause for a moment rather than show it.
+- **No clean copy?** Ads stay blocked. The player shows **Ads blocked - waiting for ad-free
+  video** until playable video returns; this can last for the entire ad break.
 - **When the break ends,** the player reloads for a moment and returns to your usual quality and
   volume.
 
