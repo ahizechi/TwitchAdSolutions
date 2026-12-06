@@ -16,7 +16,8 @@ Twitch stream  ──►  ad break?  ──►  ad-free copy of the stream  ─�
 
 **[Install VAFT](https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js)**
 in a userscript manager such as [Violentmonkey](https://violentmonkey.github.io/) or
-[Tampermonkey](https://www.tampermonkey.net/), then reload Twitch. Your manager keeps it up to date.
+[Tampermonkey](https://www.tampermonkey.net/), then reload Twitch. For Tampermonkey,
+check the [automatic update settings](#automatic-updates-in-tampermonkey) below.
 
 Use one Twitch ad blocker at a time. Two scripts fighting over the same player cause freezes and
 black screens.
@@ -56,6 +57,32 @@ your manager will offer to replace it.
    and press **Install**.
 3. **Turn off other Twitch ad blockers,** including any older copy of this script.
 4. **Reload Twitch** and start watching.
+
+### Automatic updates in Tampermonkey
+
+1. **Install from this fork once.** Open the
+   [VAFT install link](https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js)
+   and choose **Install** or **Update**. An older upstream installation checks the upstream
+   repository until you replace it with this copy. When switching, Tampermonkey may warn
+   that the update URL has changed; the expected new URL is shown below.
+2. Open **Tampermonkey → Dashboard → Settings**. Under **Userscript Update**, set
+   **Check Interval** to **Every Day** and enable **Automatic installation**. These settings
+   apply to your installed userscripts.
+3. Return to **Installed Userscripts**, click the **Edit** pencil for **TwitchAdSolutions
+   (vaft)**, then open that script's **Settings** tab. Under **Updates**, enable **Check for
+   updates** and confirm that **Update URL** is:
+
+   ```text
+   https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js
+   ```
+
+4. Click **Save** if you changed the script's update settings. Use **Check for userscript
+   updates** on the same panel to check immediately, then reload Twitch after an update
+   to load the new version.
+
+Tampermonkey will check this fork for newer versions on its update schedule. You do not need
+to reinstall the script for each release. The separate **Externals → Update Interval** setting
+controls dependencies; it is not the userscript's update schedule.
 
 ### Using uBlock Origin instead
 
