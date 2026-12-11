@@ -1,17 +1,17 @@
-name: Publish fork release
+name: Publish release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: New tag beginning with fork-v
+        description: New tag beginning with release-v, such as release-v37.1.0
         required: true
         type: string
 
 permissions: {}
 
 concurrency:
-  group: publish-fork-release
+  group: publish-release
   cancel-in-progress: false
 
 jobs:
@@ -61,9 +61,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "$RELEASE_TAG" =~ ^fork-v[0-9A-Za-z][0-9A-Za-z._-]*$ ]] ||
+          if [[ ! "$RELEASE_TAG" =~ ^release-v[0-9A-Za-z][0-9A-Za-z._-]*$ ]] ||
              ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
-            echo "Use a new fork-v tag, such as fork-v1.0.0." >&2
+            echo "Use a new release-v tag, such as release-v37.1.0." >&2
             exit 1
           fi
           if [[ ! "$TESTED_SHA" =~ ^[0-9a-f]{40}$ || "$TESTED_SHA" != "$GITHUB_SHA" ]]; then
