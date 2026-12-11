@@ -977,7 +977,7 @@ twitch-videoad.js text/javascript
             if (adBlockDiv == null) {
                 adBlockDiv = document.createElement('div');
                 adBlockDiv.className = 'adblock-overlay';
-                adBlockDiv.innerHTML = '<div class="player-adblock-notice" style="color: white; background-color: rgba(0, 0, 0, 0.8); position: absolute; top: 0px; left: 0px; padding: 5px;"><p></p></div>';
+                adBlockDiv.innerHTML = '<div class="player-adblock-notice" role="status" aria-live="polite" style="position: absolute; top: 8px; left: 8px; padding: 4px 8px; border-radius: 4px; color: #fff; background-color: rgba(0, 0, 0, 0.8); font-size: 13px; line-height: 20px; pointer-events: none;"><p style="margin: 0;"></p></div>';
                 adBlockDiv.style.display = 'none';
                 adBlockDiv.P = adBlockDiv.querySelector('p');
                 playerRootDiv.appendChild(adBlockDiv);
