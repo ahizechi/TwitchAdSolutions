@@ -2,7 +2,7 @@ twitch-videoad.js text/javascript
 (function() {
     'use strict';
     if ( /(^|\.)twitch\.tv$/.test(document.location.hostname) === false ) { return; }
-    const ourTwitchAdSolutionsVersion = 28;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 29;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
         return;
@@ -11,19 +11,27 @@ twitch-videoad.js text/javascript
     function declareOptions(scope) {
         scope.AdSignifier = 'stitched';
         scope.ClientID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
+        // Tried in order during an ad; the first one without ads is used. A '-IOS', '-ANDROID', '-PS4' or '-WEB'
+        // suffix requests that player type on that platform.
         scope.BackupPlayerTypes = [
-            'embed',//Source
+            'site',//Source
+            'site-IOS',//Source
             'popout',//Source
             'autoplay',//360p
+            'embed',//Source (Twitch often refuses embed tokens on twitch.tv, so it is tried last)
             //'picture-by-picture-CACHED'//360p (-CACHED is an internal suffix and is removed)
         ];
-        scope.FallbackPlayerType = 'embed';
+        scope.FallbackPlayerType = 'site';
         scope.ForceAccessTokenPlayerType = 'popout';
+        scope.BackupTokensSignedOut = true;// Request backup streams as a signed-out viewer. Signed-in backup streams usually carry the same ad break as the main stream
+        scope.SignedOutDeviceID = null;
+        scope.BackupRequestTimeout = 8000;// Give up on a backup stream request after this many milliseconds
+        scope.FailedBackupRetryDelay = 15000;// Skip a backup player type whose token or playlist request failed for this many milliseconds
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
         scope.PlayerReloadMinimalRequestsTime = 1500;
-        scope.PlayerReloadMinimalRequestsPlayerIndex = 2;//autoplay
+        scope.PlayerReloadMinimalRequestsPlayerType = 'autoplay';
         scope.HasTriggeredPlayerReload = false;
         scope.StreamInfos = Object.create(null);
         scope.StreamInfosByUrl = Object.create(null);
@@ -132,6 +140,9 @@ twitch-videoad.js text/javascript
                     ${isVariantAvailable.toString()}
                     ${absolutePlaylist.toString()}
                     ${resolvePlaylistUri.toString()}
+                    ${segmentUrlAfter.toString()}
+                    ${fetchBackup.toString()}
+                    ${parseBackupCandidate.toString()}
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
@@ -288,6 +299,43 @@ twitch-videoad.js text/javascript
         } catch {
             return null;
         }
+    }
+
+    // Tags may appear between #EXTINF and its URI. Returns the absolute URL of the segment the player fetches.
+    function segmentUrlAfter(lines, extinfIndex, baseUrl) {
+        let index = extinfIndex + 1;
+        while (index < lines.length && lines[index].startsWith('#') && !lines[index].startsWith('#EXTINF')) index++;
+        const uri = lines[index];
+        return uri && !uri.startsWith('#') ? resolvePlaylistUri(uri, baseUrl) : null;
+    }
+
+    async function fetchBackup(realFetch, url) {
+        let timer;
+        try {
+            return await Promise.race([
+                realFetch(url),
+                new Promise((resolve, reject) => {
+                    timer = setTimeout(() => reject(new Error('Backup stream request timed out')), BackupRequestTimeout);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    // 'site-IOS' is player type 'site' requested on platform 'ios'. Unsuffixed types use 'web', except autoplay.
+    function parseBackupCandidate(candidate) {
+        let playerType = candidate;
+        let platform = candidate === 'autoplay' ? 'android' : 'web';
+        const dash = candidate.lastIndexOf('-');
+        if (dash > 0) {
+            const suffix = candidate.slice(dash + 1).toLowerCase();
+            if (['ios', 'android', 'ps4', 'web'].includes(suffix)) {
+                playerType = candidate.slice(0, dash);
+                platform = suffix;
+            }
+        }
+        return { playerType, platform, hasPlatform: playerType !== candidate };
     }
 
     function absolutePlaylist(text, baseUrl) {
@@ -501,12 +549,7 @@ twitch-videoad.js text/javascript
                 .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
             lines[i] = line;
             if (line.startsWith('#EXTINF')) {
-                // Tags may appear between EXTINF and its URI. Cache the URL the player actually fetches.
-                let segmentIndex = i + 1;
-                while (segmentIndex < lines.length && lines[segmentIndex].startsWith('#') &&
-                    !lines[segmentIndex].startsWith('#EXTINF')) segmentIndex++;
-                const uri = lines[segmentIndex];
-                const segmentUrl = uri && !uri.startsWith('#') ? resolvePlaylistUri(uri, baseUrl) : null;
+                const segmentUrl = segmentUrlAfter(lines, i, baseUrl);
                 if (!segmentUrl) continue;
                 if (stripAllSegments || AllSegmentsAreAdSegments || (hasAdMetadata && !line.includes(',live'))) {
                     if (!AdSegmentCache.has(segmentUrl)) streamInfo.NumStrippedAdSegments++;
@@ -593,26 +636,21 @@ twitch-videoad.js text/javascript
                 const lines = textStr.replaceAll('\r', '').split('\n');
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
-                    if (line.startsWith('#EXTINF') && lines.length > i + 1) {
-                        if (!line.includes(',live') && !streamInfo.RequestedAds.has(lines[i + 1])) {
-                            // Only request one .ts file per .m3u8 request to avoid making too many requests
-                            //console.log('Fetch ad .ts file');
-                            streamInfo.RequestedAds.add(lines[i + 1]);
-                            if (streamInfo.RequestedAds.size > 256) {
-                                streamInfo.RequestedAds.delete(streamInfo.RequestedAds.values().next().value);
-                            }
-                            fetch(lines[i + 1]).then(response => response.blob()).catch(() => {});
-                            break;
+                    const adSegmentUrl = line.startsWith('#EXTINF') && !line.includes(',live') ? segmentUrlAfter(lines, i, url) : null;
+                    if (adSegmentUrl && !streamInfo.RequestedAds.has(adSegmentUrl)) {
+                        // Only request one .ts file per .m3u8 request to avoid making too many requests
+                        streamInfo.RequestedAds.add(adSegmentUrl);
+                        if (streamInfo.RequestedAds.size > 256) {
+                            streamInfo.RequestedAds.delete(streamInfo.RequestedAds.values().next().value);
                         }
+                        fetch(adSegmentUrl).then(response => response.blob()).catch(() => {});
+                        break;
                     }
                 }
             }
+            // Variants without a resolution (audio only) have no matching backup, so their ads are stripped instead
             const currentResolution = streamInfo.Urls[url];
-            if (!currentResolution) {
-                console.log('Ads will leak due to missing resolution info for ' + url);
-                return textStr;
-            }
-            const isHevc = currentResolution.Codecs?.startsWith('hev') || currentResolution.Codecs?.startsWith('hvc');
+            const isHevc = currentResolution?.Codecs?.startsWith('hev') || currentResolution?.Codecs?.startsWith('hvc');
             if (((isHevc && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8) {
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
@@ -627,13 +665,17 @@ twitch-videoad.js text/javascript
             let isDoingMinimalRequests = false;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
                 // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
-                startIndex = PlayerReloadMinimalRequestsPlayerIndex;
+                startIndex = Math.max(0, BackupPlayerTypes.indexOf(PlayerReloadMinimalRequestsPlayerType));
                 isDoingMinimalRequests = true;
             }
-            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
+            const failedBackups = streamInfo.FailedBackupPlayerTypes ??= new Map();
+            for (let playerTypeIndex = startIndex; currentResolution && !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
                 const playerType = BackupPlayerTypes[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const isFullyCachedPlayerType = playerType != realPlayerType;
+                if (failedBackups.get(playerType) > Date.now() - FailedBackupRetryDelay) {
+                    continue;
+                }
                 for (let i = 0; i < 2; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
                     let isFreshM3u8 = false;
@@ -642,22 +684,33 @@ twitch-videoad.js text/javascript
                         isFreshM3u8 = true;
                         try {
                             const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
-                            if (accessTokenResponse.status === 200) {
-                                const accessToken = await accessTokenResponse.json();
+                            const accessToken = accessTokenResponse.status === 200 ? await accessTokenResponse.json() : null;
+                            // Embed tokens have been seen without the data wrapper
+                            const token = accessToken?.data?.streamPlaybackAccessToken || accessToken?.streamPlaybackAccessToken;
+                            if (token) {
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                                urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                                urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                const encodingsM3u8Response = await realFetch(urlInfo.href);
+                                urlInfo.searchParams.set('sig', token.signature);
+                                urlInfo.searchParams.set('token', token.value);
+                                const candidate = parseBackupCandidate(realPlayerType);
+                                if (candidate.hasPlatform) {
+                                    urlInfo.searchParams.set('player_type', candidate.playerType);
+                                }
+                                const encodingsM3u8Response = await fetchBackup(realFetch, urlInfo.href);
                                 if (encodingsM3u8Response.status === 200) {
                                     encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = absolutePlaylist(await encodingsM3u8Response.text(), encodingsM3u8Response.url || urlInfo.href);
                                 }
                             }
                         } catch (err) {}
+                        if (!encodingsM3u8) {
+                            failedBackups.set(playerType, Date.now());
+                            break;
+                        }
+                        failedBackups.delete(playerType);
                     }
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
-                            const streamM3u8Response = streamM3u8Url ? await realFetch(streamM3u8Url) : null;
+                            const streamM3u8Response = streamM3u8Url ? await fetchBackup(realFetch, streamM3u8Url) : null;
                             if (streamM3u8Response?.status == 200) {
                                 const m3u8Text = absolutePlaylist(await streamM3u8Response.text(), streamM3u8Response.url || streamM3u8Url);
                                 if (m3u8Text) {
@@ -746,7 +799,8 @@ twitch-videoad.js text/javascript
                 return [key, Number.isNaN(num) ? value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value : num];
             }));
     }
-    function getAccessToken(channelName, playerType) {
+    function getAccessToken(channelName, candidate) {
+        const { playerType, platform } = parseBackupCandidate(candidate);
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -755,7 +809,7 @@ twitch-videoad.js text/javascript
                 isVod: false,
                 vodID: "",
                 playerType: playerType,
-                platform: playerType == 'autoplay' ? 'android' : 'web'
+                platform: platform
             },
             extensions: {
                 persistedQuery: {
@@ -764,9 +818,9 @@ twitch-videoad.js text/javascript
                 }
             }
         };
-        return gqlRequest(body, playerType);
+        return gqlRequest(body, BackupTokensSignedOut);
     }
-    function gqlRequest(body, playerType) {
+    function gqlRequest(body, signedOut) {
         if (!GQLDeviceID) {
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -783,6 +837,22 @@ twitch-videoad.js text/javascript
             ...(ClientVersion && {'Client-Version': ClientVersion}),
             ...(ClientSession && {'Client-Session-Id': ClientSession})
         };
+        if (signedOut) {
+            // What a signed-out viewer sends: no login, integrity token or session, and its own device ID.
+            // The page sends this cross-origin without cookies, so leaving out the headers is enough.
+            if (!SignedOutDeviceID) {
+                SignedOutDeviceID = '';
+                const characters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+                for (let i = 0; i < 32; i++) {
+                    SignedOutDeviceID += characters.charAt(Math.floor(Math.random() * characters.length));
+                }
+            }
+            headers = {
+                'Client-ID': ClientID,
+                'X-Device-Id': SignedOutDeviceID,
+                ...(ClientVersion && {'Client-Version': ClientVersion})
+            };
+        }
         return new Promise((resolve, reject) => {
             const requestId = Math.random().toString(36).substring(2, 15);
             const fetchRequest = {

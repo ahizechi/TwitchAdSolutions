@@ -192,6 +192,7 @@ globalThis.fetch = async (input, init) => {
     const match = inputRoutes.get(request.url);
     if (!match) throw new Error('No fake route for ' + request.url);
     if (match.init.networkError) throw new Error(match.init.networkError);
+    if (match.init.hang) return new Promise(() => {});
     return new Response(match.body, { url: request.url, type: 'basic', ...match.init });
 };
 

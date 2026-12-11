@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      1.57
+// @version      1.58
 // @updateURL    https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -13,7 +13,7 @@
 // ==/UserScript==
 (function() {
     'use strict';
-    const ourTwitchAdSolutionsVersion = 27;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 28;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping video-swap-new as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
         return;
@@ -21,8 +21,13 @@
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
     function declareOptions(scope) {
         // Options / globals
-        scope.OPT_BACKUP_PLAYER_TYPES = [ 'autoplay', 'picture-by-picture', /*'autoplay-ALT',*/ 'embed' ];
+        // Tried in order during an ad; the first one without ads is used. A '-IOS', '-ANDROID', '-PS4' or '-WEB'
+        // suffix requests that player type on that platform. Embed is last because Twitch often refuses it on twitch.tv.
+        scope.OPT_BACKUP_PLAYER_TYPES = [ 'site', 'site-IOS', 'popout', 'autoplay', 'picture-by-picture', 'embed' ];
         scope.OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE = 'popout';
+        scope.OPT_BACKUP_TOKENS_SIGNED_OUT = true;// Request backup streams as a signed-out viewer. Signed-in backup streams usually carry the same ad break as the main stream
+        scope.OPT_BACKUP_REQUEST_TIMEOUT = 8000;// Give up on a backup stream request after this many milliseconds
+        scope.SignedOutDeviceID = null;
         scope.AD_SIGNIFIER = 'stitched-ad';
         scope.LIVE_SIGNIFIER = ',live';
         scope.CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
@@ -125,6 +130,9 @@
                     ${isVariantAvailable.toString()}
                     ${absolutePlaylist.toString()}
                     ${resolvePlaylistUri.toString()}
+                    ${segmentUrlAfter.toString()}
+                    ${fetchBackup.toString()}
+                    ${parseBackupCandidate.toString()}
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
@@ -297,7 +305,7 @@
         streamInfo.LastBackupAttempt = Date.now();
         if (streamInfo.BackupEncodings && !streamInfo.BackupEncodings.includes(url)) {
             const streamM3u8Url = getStreamUrlForResolution(streamInfo.BackupEncodings, resolutionInfo);
-            const streamM3u8Response = streamM3u8Url ? await realFetch(streamM3u8Url) : null;
+            const streamM3u8Response = streamM3u8Url ? await fetchBackup(realFetch, streamM3u8Url) : null;
             if (streamM3u8Response?.status === 200) {
                 return absolutePlaylist(await streamM3u8Response.text(), streamM3u8Response.url || streamM3u8Url);
             }
@@ -308,16 +316,22 @@
             if (!streamInfo.BackupEncodingsStatus.has(playerType)) {
                 try {
                     const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, playerType);
-                    if (accessTokenResponse != null && accessTokenResponse.status === 200) {
-                        const accessToken = await accessTokenResponse.json();
+                    const accessToken = accessTokenResponse?.status === 200 ? await accessTokenResponse.json() : null;
+                    // Embed tokens have been seen without the data wrapper
+                    const token = accessToken?.data?.streamPlaybackAccessToken || accessToken?.streamPlaybackAccessToken;
+                    if (token) {
                         const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                        urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                        urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                        const encodingsM3u8Response = await realFetch(urlInfo.href);
+                        urlInfo.searchParams.set('sig', token.signature);
+                        urlInfo.searchParams.set('token', token.value);
+                        const candidate = parseBackupCandidate(playerType);
+                        if (candidate.hasPlatform) {
+                            urlInfo.searchParams.set('player_type', candidate.playerType);
+                        }
+                        const encodingsM3u8Response = await fetchBackup(realFetch, urlInfo.href);
                         if (encodingsM3u8Response != null && encodingsM3u8Response.status === 200) {
                             let encodingsM3u8 = absolutePlaylist(await encodingsM3u8Response.text(), encodingsM3u8Response.url || urlInfo.href);
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, resolutionInfo);
-                            const streamM3u8Response = streamM3u8Url ? await realFetch(streamM3u8Url) : null;
+                            const streamM3u8Response = streamM3u8Url ? await fetchBackup(realFetch, streamM3u8Url) : null;
                             if (streamM3u8Response?.status === 200) {
                                 const backTextStr = absolutePlaylist(await streamM3u8Response.text(), streamM3u8Response.url || streamM3u8Url);
                                 if ((!backTextStr.includes(AD_SIGNIFIER) && (SimulatedAdsDepth == 0 || i >= SimulatedAdsDepth - 1)) || i >= playerTypes.length - 1) {
@@ -391,12 +405,7 @@
                 .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
             lines[i] = line;
             if (line.startsWith('#EXTINF')) {
-                // Tags may appear between EXTINF and its URI. Cache the URL the player actually fetches.
-                let segmentIndex = i + 1;
-                while (segmentIndex < lines.length && lines[segmentIndex].startsWith('#') &&
-                    !lines[segmentIndex].startsWith('#EXTINF')) segmentIndex++;
-                const uri = lines[segmentIndex];
-                const segmentUrl = uri && !uri.startsWith('#') ? resolvePlaylistUri(uri, baseUrl) : null;
+                const segmentUrl = segmentUrlAfter(lines, i, baseUrl);
                 if (!segmentUrl) continue;
                 if (stripAllSegments || AllSegmentsAreAdSegments || (hasAdMetadata && !line.includes(',live'))) {
                     if (!AdSegmentCache.has(segmentUrl)) streamInfo.NumStrippedAdSegments++;
@@ -434,6 +443,11 @@
         }
         const currentResolution = streamInfo.Urls.get(url);
         if (!currentResolution) {
+            // Variants without a resolution (audio only) have no matching backup, so their ads are stripped instead
+            if (IsAdStrippingEnabled) {
+                textStr = stripAdSegments(textStr, false, streamInfo, url);
+                updateAdblockBannerForStream(streamInfo);
+            }
             return textStr;
         }
         const haveAdTags = textStr.includes(AD_SIGNIFIER) || (SimulatedAdsDepth > 0 && (!streamInfo.BackupEncodings || !streamInfo.BackupEncodings.includes(url) || SimulatedAdsDepth - 1 > streamInfo.BackupEncodingsPlayerTypeIndex));
@@ -458,19 +472,18 @@
                         postMessage({key:'UboReloadPlayer'});
                     } else if (!streamM3u8.includes('"MIDROLL"') && !streamM3u8.includes('"midroll"')) {
                         const lines = streamM3u8.replaceAll('\r', '').split('\n');
+                        const baseUrl = streamM3u8Response.url || streamM3u8Url;
                         for (let i = 0; i < lines.length; i++) {
                             const line = lines[i];
-                            if (line.startsWith('#EXTINF') && lines.length > i + 1) {
-                                if (!line.includes(LIVE_SIGNIFIER) && !streamInfo.RequestedAds.has(lines[i + 1])) {
-                                    // Only request one .ts file per .m3u8 request to avoid making too many requests
-                                    //console.log('Fetch ad .ts file');
-                                    streamInfo.RequestedAds.add(lines[i + 1]);
-                                    if (streamInfo.RequestedAds.size > 256) {
-                                        streamInfo.RequestedAds.delete(streamInfo.RequestedAds.values().next().value);
-                                    }
-                                    fetch(lines[i + 1]).then(response => response.blob()).catch(() => {});
-                                    break;
+                            const adSegmentUrl = line.startsWith('#EXTINF') && !line.includes(LIVE_SIGNIFIER) ? segmentUrlAfter(lines, i, baseUrl) : null;
+                            if (adSegmentUrl && !streamInfo.RequestedAds.has(adSegmentUrl)) {
+                                // Only request one .ts file per .m3u8 request to avoid making too many requests
+                                streamInfo.RequestedAds.add(adSegmentUrl);
+                                if (streamInfo.RequestedAds.size > 256) {
+                                    streamInfo.RequestedAds.delete(streamInfo.RequestedAds.values().next().value);
                                 }
+                                fetch(adSegmentUrl).then(response => response.blob()).catch(() => {});
+                                break;
                             }
                         }
                     }
@@ -525,6 +538,46 @@
         } catch {
             return null;
         }
+    }
+
+    // Tags may appear between #EXTINF and its URI. Returns the absolute URL of the segment the player fetches.
+    function segmentUrlAfter(lines, extinfIndex, baseUrl) {
+        let index = extinfIndex + 1;
+        while (index < lines.length && lines[index].startsWith('#') && !lines[index].startsWith('#EXTINF')) index++;
+        const uri = lines[index];
+        return uri && !uri.startsWith('#') ? resolvePlaylistUri(uri, baseUrl) : null;
+    }
+
+    async function fetchBackup(realFetch, url) {
+        let timer;
+        try {
+            return await Promise.race([
+                realFetch(url),
+                new Promise((resolve, reject) => {
+                    timer = setTimeout(() => reject(new Error('Backup stream request timed out')), OPT_BACKUP_REQUEST_TIMEOUT);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    // 'site-IOS' is player type 'site' requested on platform 'ios'. Unsuffixed types use 'web', except autoplay.
+    // An '-ALT' suffix always requests a signed-out token.
+    function parseBackupCandidate(candidate) {
+        const signedOut = candidate.endsWith('-ALT');
+        let playerType = candidate.replace('-ALT', '');
+        const requested = playerType;
+        let platform = playerType === 'autoplay' ? 'android' : 'web';
+        const dash = playerType.lastIndexOf('-');
+        if (dash > 0) {
+            const suffix = playerType.slice(dash + 1).toLowerCase();
+            if (['ios', 'android', 'ps4', 'web'].includes(suffix)) {
+                playerType = playerType.slice(0, dash);
+                platform = suffix;
+            }
+        }
+        return { playerType, platform, hasPlatform: playerType !== requested, signedOut };
     }
 
     function absolutePlaylist(text, baseUrl) {
@@ -715,8 +768,8 @@
         }
         return closestResolutionUrl?.trimEnd() ?? null;
     }
-    function getAccessToken(channelName, playerType) {
-        const realPlayerType = playerType.replace('-ALT', '');
+    function getAccessToken(channelName, candidate) {
+        const { playerType, platform, signedOut } = parseBackupCandidate(candidate);
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -724,8 +777,8 @@
                 login: channelName,
                 isVod: false,
                 vodID: "",
-                playerType: realPlayerType,
-                platform: realPlayerType == 'autoplay' ? 'android' : 'web'
+                playerType: playerType,
+                platform: platform
             },
             extensions: {
                 persistedQuery: {
@@ -734,9 +787,9 @@
                 }
             }
         };
-        return gqlRequest(body, playerType);
+        return gqlRequest(body, signedOut || OPT_BACKUP_TOKENS_SIGNED_OUT);
     }
-    function gqlRequest(body, playerType) {
+    function gqlRequest(body, signedOut) {
         if (!gql_device_id) {
             gql_device_id = '';
             const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -750,10 +803,19 @@
             'Authorization': AuthorizationHeader,
             ...(ClientIntegrityHeader && {'Client-Integrity': ClientIntegrityHeader})
         };
-        if (playerType.includes('-ALT')) {
+        if (signedOut) {
+            // What a signed-out viewer sends: no login or integrity token, and its own device ID.
+            // The page sends this cross-origin without cookies, so leaving out the headers is enough.
+            if (!SignedOutDeviceID) {
+                SignedOutDeviceID = '';
+                const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+                for (let i = 0; i < 32; i += 1) {
+                    SignedOutDeviceID += chars.charAt(Math.floor(Math.random() * chars.length));
+                }
+            }
             headers = {
                 'Client-Id': CLIENT_ID,
-                'X-Device-Id': gql_device_id
+                'X-Device-Id': SignedOutDeviceID
             };
         }
         return new Promise((resolve, reject) => {

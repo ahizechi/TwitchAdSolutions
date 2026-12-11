@@ -34,7 +34,91 @@ async function playback(source, path) {
     return { page, worker };
 }
 
+function setBackupTypes(worker, types) {
+    worker.run(`
+        if (typeof BackupPlayerTypes !== 'undefined') {
+            BackupPlayerTypes = ${json(types)};
+            PlayerReloadMinimalRequestsTime = 0;
+        } else OPT_BACKUP_PLAYER_TYPES = ${json(types)};
+    `);
+}
+
+function tokenResponse(signature) {
+    return `graphQLResponse = {status: 200, body: JSON.stringify({data: {
+        streamPlaybackAccessToken: {signature: ${json(signature)}, value: ${json(signature)}}
+    }})};`;
+}
+
 const cases = [
+    {
+        name: 'requests backup streams as a signed-out viewer on the requested platform',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`AuthorizationHeader = 'OAuth fixture-login'; ClientIntegrityHeader = 'fixture-integrity';
+                ${tokenResponse('signed-out')}`);
+            setBackupTypes(worker, ['site-IOS']);
+            fixture(worker, `${masterUrl}&sig=signed-out&token=signed-out&player_type=site`, masterPlaylist(host + '/backup.m3u8'));
+            fixture(worker, host + '/backup.m3u8', plainMedia.replace('live.ts', 'backup.ts'));
+            fixture(worker, mediaUrl, adMedia);
+            const swapped = await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.match(await swapped.text(), /backup\.ts/, 'the ad-free backup stream replaces the ad');
+            const request = worker.evaluate("workerMessages.find(m => m.key === 'FetchRequest').value");
+            const variables = JSON.parse(request.options.body).variables;
+            assert.deepEqual([variables.playerType, variables.platform], ['site', 'ios']);
+            const headers = Object.keys(request.options.headers).map(name => name.toLowerCase());
+            assert.ok(!headers.includes('authorization'), 'the backup token is not tied to the login');
+            assert.ok(!headers.includes('client-integrity'));
+            assert.ok(request.options.headers['X-Device-Id'], 'a signed-out viewer still sends a device ID');
+        },
+    },
+    {
+        name: 'strips ads from a variant without a resolution',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const worker = loadWorker(page);
+            const audioUrl = host + '/audio.m3u8';
+            fixture(worker, masterUrl, masterPlaylist(mediaUrl) + '#EXT-X-STREAM-INF:BANDWIDTH=50000,CODECS="mp4a.40.2"\n' + audioUrl + '\n');
+            fixture(worker, mediaUrl, plainMedia);
+            await worker.run(`fetch(${json(masterUrl)})`);
+            const segment = host + '/audio-ad.ts';
+            fixture(worker, segment, 'advert audio');
+            fixture(worker, audioUrl, adMedia.replace('#EXTINF:1,live\n' + host + '/live.ts', '#EXTINF:1,Amazon\n' + segment));
+            await worker.run(`fetch(${json(audioUrl)})`);
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), true, 'audio-only playback does not let ads through');
+            assert.notEqual(await (await worker.run(`fetch(${json(segment)})`)).text(), 'advert audio');
+        },
+    },
+    {
+        name: 'settles the playlist when a backup stream request hangs',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(tokenResponse('hangs'));
+            setBackupTypes(worker, ['fixture']);
+            fixture(worker, `${masterUrl}&sig=hangs&token=hangs`, '', { hang: true });
+            fixture(worker, mediaUrl, adMedia);
+            const request = worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal((await outcome(request)).state, 'pending', 'fixture is waiting for the backup stream');
+            worker.run('advance(8000)');
+            assert.equal((await outcome(request)).state, 'fulfilled', 'a stuck backup request does not stall playback');
+        },
+    },
+    {
+        name: 'waits before retrying a backup player type that failed',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(`graphQLResponse = {status: 503, body: '{}'};`);
+            setBackupTypes(worker, ['fixture']);
+            fixture(worker, mediaUrl, adMedia);
+            const requests = () => worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest').length");
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(requests(), 1, 'a failed player type is not requested on every playlist');
+            worker.run('advance(15000)');
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(requests(), 2, 'the player type is tried again later in the same break');
+        },
+    },
     {
         name: 'recovers a backup during the same ad break',
         only: 'video-swap-new',
@@ -440,7 +524,7 @@ const cases = [
             `);
             page.run(source, path);
             const worker = page.run(`new Worker('blob:https://www.twitch.tv/player-fixture')`);
-            assert.ok(worker.source, 'the fork wraps the player worker');
+            assert.ok(worker.source, 'this script wraps the player worker');
             assert.equal(typeof worker.upstream, 'undefined', 'the upstream Worker class is removed');
 
             const newer = loadScript('', 'empty.js');
