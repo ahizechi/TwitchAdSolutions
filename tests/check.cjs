@@ -52,7 +52,7 @@ function checkInstallUrls(scripts, ref) {
     const pattern = /https:\/\/(?:raw\.githubusercontent\.com\/[^/) ]+\/TwitchAdSolutions\/|github\.com\/[^/) ]+\/TwitchAdSolutions\/raw\/)[^\s)]+\.js\b/g;
     for (const doc of documentation) {
         for (const install of doc.match(pattern) ?? []) {
-            assert.ok(knownUrls.includes(install), `Install link does not select a shipped fork script: ${install}`);
+            assert.ok(knownUrls.includes(install), `Install link does not select a shipped script: ${install}`);
         }
     }
     for (const entry of scripts) {
@@ -120,9 +120,9 @@ async function main() {
         if (!only) {
             try {
                 checkInstallUrls(scripts, ref);
-                report('install and update URLs select shipped fork scripts');
+                report('install and update URLs select shipped scripts');
             } catch (error) {
-                report('install and update URLs select shipped fork scripts', error);
+                report('install and update URLs select shipped scripts', error);
             }
         }
         const applicable = cases.filter(test => !only || test.name === only);

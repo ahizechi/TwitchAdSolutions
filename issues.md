@@ -1,59 +1,59 @@
-# Issues with `vaft` / `video-swap-new`
+# Troubleshooting
 
-## Neither script works
+Fixes for common problems with VAFT and video-swap-new. Start by updating the script and reloading Twitch: many
+problems are already fixed in the newest version.
 
-If you're using the uBlock Origin version of the script you need to make sure that it's set up correctly based on the instructions in the README. Check the script is active by opening your browsers developer console, refreshing a stream, and searching for `hookWorkerFetch (vaft)` / `hookWorkerFetch (video-swap-new)`. If you don't see this, then the script isn't being injected and you need to find the reason why.
+## The script doesn't seem to run
 
-If you're using Chrome with a Manifest V3 based userscript manager (e.g. Tampermonkey) you need to manually enable user script permissions in the extension settings:
+- **Chrome, Edge or Brave with Tampermonkey or Violentmonkey:** the browser has to allow user scripts. Go to
+  `chrome://extensions`, click **Details** on the userscript manager, and turn on **Allow user scripts**.
+- **uBlock Origin:** check the filter and the `userResourcesLocation` URL from the
+  [README](README.md#using-ublock-origin-instead), then restart the browser.
+- **Check it's running:** open the browser's developer console (F12), reload a stream and search the console for
+  `hookWorkerFetch (vaft)` or `hookWorkerFetch (video-swap-new)`. If it isn't there, the script isn't loading.
+- **Another ad blocker for Twitch** can stop it working. Turn the others off and keep one.
 
-- Go to `chrome://extensions`
-- Click the `Details` button on the extension
-- Where it says `Allow user scripts` make sure it's enabled
+## The player shows a loading wheel or black screen during an ad
 
+The **Ads blocked - waiting for ad-free video** banner means Twitch had no ad-free copy of the stream to give, so the
+script is holding back the ad. The video can stay black or keep loading until the break ends; it comes back by
+itself. Older versions called this `Blocking ads (stripping)`.
 
-## Streams sometimes appear offline when ads occur
+If it's still stuck after the break, reload Twitch.
 
-The cause remains unresolved in [upstream issue #477](https://github.com/pixeltris/TwitchAdSolutions/issues/477).
+Some systems also show a black screen for a while when the player reloads at the start or end of a break. There's no
+fix for this yet; try the other script.
 
-## The player shows a loading wheel for a long time
+## The stream looks offline during ads
 
-The **Ads blocked - waiting for ad-free video** banner means the script is suppressing
-ad segments. Older versions call this `Blocking ads (stripping)`. The video can remain
-black or show a loading wheel for the whole ad break if Twitch supplies no playable
-ad-free copy. The script keeps ads blocked and resumes when playable video returns.
+This is a known problem without a fix yet. See
+[the original project's report](https://github.com/pixeltris/TwitchAdSolutions/issues/477).
 
-Update the script and reload Twitch if it remains stuck after the break. The current
-scripts release cached ad URLs when they become live again; video-swap-new also retries
-failed backups during the same break after a five-second cooldown.
+## Freezing, buffering or out-of-sync audio (VAFT)
 
-## Mobile Twitch is unsupported
+The player can stall when it switches streams during an ad. VAFT watches for this and pauses and resumes the player
+for you. If it still happens, you can change these settings near the top of the script, in `declareOptions`:
 
-The scripts target desktop Twitch. See the [catalog](full-list.md) for third-party mobile options.
+- `PlayerBufferingDoPlayerReload = true`: reload the player instead of pausing and resuming. This fixes more stalls
+  but takes a little longer.
+- `PlayerBufferingDelay` and `PlayerBufferingSameStateCount`: raise these if it kicks in while the stream is
+  genuinely buffering.
+- `PlayerBufferingMinRepeatDelay`: raise it if it kicks in too often, lower it if it waits too long to try again.
+- `AlwaysReloadPlayerOnAd = true`: reload the player at the start of every ad, which can stop freezes there.
+- `PlayerBufferingFix = false`: turn this off completely.
 
-## Long black screen during ads
+An automatic update replaces the script, so it undoes these changes. To keep them, turn off updates for the script
+in your userscript manager and check back here for new versions yourself.
 
-The scripts can reload the player when entering/leaving ads. On some systems this may cause a long period of time where the player is black as the player is loading back in. There currently isn't any fix for this. Try a different script / solution.
+## Freezing or buffering during ads (video-swap-new)
 
-## `vaft`
+There's no fix for this in video-swap-new. Try VAFT instead.
 
-### Freezing / buffering / repeating segments / audio desyncs
+## Twitch on a phone
 
-`vaft` has a long standing problem of playback problems (freezing / buffering / repeating segments / audio desyncs).
+The scripts work only on Twitch in a desktop browser. See the [full list](full-list.md) for options on phones.
 
-The player may switch between media playlists during ads, which can interrupt playback. Pausing and resuming can restore playback.
+## Something else
 
-The script is configured to do this automatically for you:
-
-https://github.com/pixeltris/TwitchAdSolutions/blob/9cae451c04a9a94859da7de19c367b58afdd95bc/vaft/vaft.user.js#L49-L54
-
-- If it triggers but it still freezes try setting `PlayerBufferingDoPlayerReload` to `true`. Player reloads generally have less problems.
-- If you're having issues with it triggering when the player is genuinely buffering then adjust `PlayerBufferingDelay` / `PlayerBufferingSameStateCount`.
-- If it triggers too frequently then increase the value of `PlayerBufferingMinRepeatDelay`. Decrease this if it triggers, freezes, then has to wait a long time to re-trigger.
-- If you don't want to use this and would like to fix the buffering manually yourself you can set `PlayerBufferingFix` to `false`.
-- Setting `AlwaysReloadPlayerOnAd` to `true` may reduce freezing issues when entering into ads.
-
-## `video-swap-new`
-
-### Freezing / buffering during ads
-
-There currently isn't a fix for freezing / buffering issues for `video-swap-new`. Try a different script / solution.
+[Report it here](https://github.com/ahizechi/TwitchAdSolutions/issues) with your browser, your userscript manager
+or uBlock Origin, and the script's version.
