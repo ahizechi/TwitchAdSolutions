@@ -120,6 +120,95 @@ const cases = [
         },
     },
     {
+        name: 'waits before asking again for a backup stream that also had ads',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            const adOnly = segment => adMedia.replace('#EXTINF:1,live\n' + host + '/live.ts', '#EXTINF:1,Amazon\n' + host + '/' + segment);
+            worker.run(tokenResponse('with-ads'));
+            setBackupTypes(worker, ['site', 'popout']);
+            for (const suffix of ['', '&player_type=site']) {
+                fixture(worker, `${masterUrl}&sig=with-ads&token=with-ads${suffix}`, masterPlaylist(host + '/backup.m3u8'));
+            }
+            fixture(worker, host + '/backup.m3u8', adOnly('backup-ad.ts'));
+            fixture(worker, mediaUrl, adOnly('main-ad.ts'));
+            for (const segment of ['backup-ad.ts', 'main-ad.ts']) fixture(worker, host + '/' + segment, 'advert');
+            const requests = () => worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest').length");
+            const playedSegments = async () => {
+                const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+                const segments = playlist.split('\n').filter(line => line.endsWith('.ts'));
+                return Promise.all(segments.map(async segment => (await worker.run(`fetch(${json(segment)})`)).text()));
+            };
+            assert.ok(!(await playedSegments()).includes('advert'));
+            assert.equal(requests(), 2, 'each backup type is asked once');
+            worker.run('advance(2000)');
+            assert.ok(!(await playedSegments()).includes('advert'), 'ads stay blocked while backups wait');
+            assert.equal(requests(), 2, 'a backup with ads is not asked again on the next refresh');
+            worker.run('advance(3000)');
+            await playedSegments();
+            assert.equal(requests(), 4, 'the backups are checked again later in the same break');
+            worker.run('advance(2000)');
+            await playedSegments();
+            assert.equal(requests(), 4, 'they wait again after that check');
+        },
+    },
+    {
+        name: 'keeps blocking ads on the backup stream until the player reloads',
+        only: 'video-swap-new',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            const backupUrl = host + '/backup.m3u8';
+            worker.run(tokenResponse('moving-off'));
+            setBackupTypes(worker, ['fixture']);
+            fixture(worker, `${masterUrl}&sig=moving-off&token=moving-off`, masterPlaylist(backupUrl));
+            fixture(worker, backupUrl, plainMedia.replace('live.ts', 'backup.ts'));
+            fixture(worker, mediaUrl, adMedia);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            await worker.run(`fetch(${json(masterUrl)})`);
+            fixture(worker, mediaUrl, plainMedia);
+            await worker.run(`fetch(${json(backupUrl)})`);
+            assert.ok(worker.evaluate("workerMessages.some(m => m.key === 'UboReloadPlayer')"), 'fixture left the backup stream');
+            const segment = host + '/backup-ad.ts';
+            fixture(worker, segment, 'advert');
+            fixture(worker, backupUrl, adMedia.replace('#EXTINF:1,live\n' + host + '/live.ts', '#EXTINF:1,Amazon\n' + segment));
+            await worker.run(`fetch(${json(backupUrl)})`);
+            assert.notEqual(await (await worker.run(`fetch(${json(segment)})`)).text(), 'advert', 'the player has not reloaded yet');
+            fixture(worker, backupUrl, plainMedia.replace('live.ts', 'backup.ts'));
+            await worker.run(`fetch(${json(masterUrl)})`);
+            assert.equal(worker.run(`StreamInfosByUrl[${json(backupUrl)}]`), undefined, 'the reload retires the backup stream');
+        },
+    },
+    {
+        name: 'settles the playlist when the main stream check hangs',
+        only: 'video-swap-new',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            const backupUrl = host + '/backup.m3u8';
+            worker.run(tokenResponse('main-hangs'));
+            setBackupTypes(worker, ['fixture']);
+            fixture(worker, `${masterUrl}&sig=main-hangs&token=main-hangs`, masterPlaylist(backupUrl));
+            fixture(worker, backupUrl, plainMedia.replace('live.ts', 'backup.ts'));
+            fixture(worker, mediaUrl, adMedia);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            fixture(worker, mediaUrl, '', { hang: true });
+            const request = worker.run(`fetch(${json(backupUrl)})`);
+            assert.equal((await outcome(request)).state, 'pending', 'fixture is waiting for the main stream');
+            worker.run('advance(8000)');
+            assert.equal((await outcome(request)).state, 'fulfilled', 'a stuck main stream check does not stall playback');
+        },
+    },
+    {
+        name: 'starts the worker when page values contain quotes',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const value = "OAuth it's\n\"quoted\"";
+            page.run(`AuthorizationHeader = ${json(value)}; ClientIntegrityHeader = ${json(value)};`);
+            const worker = loadWorker(page);
+            assert.equal(worker.run('AuthorizationHeader'), value);
+            assert.equal(worker.run('ClientIntegrityHeader'), value);
+        },
+    },
+    {
         name: 'recovers a backup during the same ad break',
         only: 'video-swap-new',
         async run(source, path) {

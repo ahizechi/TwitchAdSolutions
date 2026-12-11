@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      37.1.1
+// @version      37.1.2
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js
@@ -38,6 +38,7 @@
         scope.SignedOutDeviceID = null;
         scope.BackupRequestTimeout = 8000;// Give up on a backup stream request after this many milliseconds
         scope.FailedBackupRetryDelay = 15000;// Skip a backup player type whose token or playlist request failed for this many milliseconds
+        scope.BackupWithAdsRetryDelay = 5000;// Skip a backup player type whose stream also had ads for this many milliseconds
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
@@ -107,7 +108,6 @@
             const workerString = proto.toString();
             if (workerStringReinsert.some((x) => workerString.includes(x))) {
                 result.push(proto);
-            } else {
             }
             proto = Object.getPrototypeOf(proto);
         }
@@ -157,17 +157,18 @@
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
+                    ${randomDeviceId.toString()}
                     ${parseAttributes.toString()}
                     ${getWasmWorkerJs.toString()}
                     ${getServerTimeFromM3u8.toString()}
                     ${replaceServerTimeInM3u8.toString()}
-                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
+                    const workerString = getWasmWorkerJs(${JSON.stringify(twitchBlobUrl)});
                     declareOptions(self);
-                    GQLDeviceID = ${GQLDeviceID ? "'" + GQLDeviceID + "'" : null};
-                    AuthorizationHeader = ${AuthorizationHeader ? "'" + AuthorizationHeader + "'" : undefined};
-                    ClientIntegrityHeader = ${ClientIntegrityHeader ? "'" + ClientIntegrityHeader + "'" : null};
-                    ClientVersion = ${ClientVersion ? "'" + ClientVersion + "'" : null};
-                    ClientSession = ${ClientSession ? "'" + ClientSession + "'" : null};
+                    GQLDeviceID = ${JSON.stringify(GQLDeviceID || null)};
+                    AuthorizationHeader = ${JSON.stringify(AuthorizationHeader || undefined)};
+                    ClientIntegrityHeader = ${JSON.stringify(ClientIntegrityHeader || null)};
+                    ClientVersion = ${JSON.stringify(ClientVersion || null)};
+                    ClientSession = ${JSON.stringify(ClientSession || null)};
                     self.addEventListener('message', function(e) {
                         if (e.data.key == 'UpdateClientVersion') {
                             ClientVersion = e.data.value;
@@ -459,6 +460,7 @@
                                 Urls: [],// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
                                 ResolutionList: [],
                                 BackupEncodingsM3U8Cache: [],
+                                BackupRetryTimes: new Map(),// player type -> time it may be requested again
                                 ActiveBackupPlayerType: null,
                                 IsMidroll: false,
                                 IsStrippingAdSegments: false,
@@ -679,12 +681,12 @@
                 startIndex = Math.max(0, BackupPlayerTypes.indexOf(PlayerReloadMinimalRequestsPlayerType));
                 isDoingMinimalRequests = true;
             }
-            const failedBackups = streamInfo.FailedBackupPlayerTypes ??= new Map();
+            const retryTimes = streamInfo.BackupRetryTimes;
             for (let playerTypeIndex = startIndex; currentResolution && !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
                 const playerType = BackupPlayerTypes[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const isFullyCachedPlayerType = playerType != realPlayerType;
-                if (failedBackups.get(playerType) > Date.now() - FailedBackupRetryDelay) {
+                if (retryTimes.get(playerType) > Date.now()) {
                     continue;
                 }
                 for (let i = 0; i < 2; i++) {
@@ -713,10 +715,9 @@
                             }
                         } catch (err) {}
                         if (!encodingsM3u8) {
-                            failedBackups.set(playerType, Date.now());
+                            retryTimes.set(playerType, Date.now() + FailedBackupRetryDelay);
                             break;
                         }
-                        failedBackups.delete(playerType);
                     }
                     if (encodingsM3u8) {
                         try {
@@ -750,6 +751,9 @@
                         break;
                     }
                 }
+                if (backupPlayerType !== playerType && !(retryTimes.get(playerType) > Date.now())) {
+                    retryTimes.set(playerType, Date.now() + BackupWithAdsRetryDelay);
+                }
             }
             if (!backupM3u8 && fallbackM3u8) {
                 backupPlayerType = FallbackPlayerType;
@@ -770,6 +774,7 @@
         } else if (streamInfo.IsShowingAd) {
             console.log('Finished blocking ads');
             streamInfo.IsShowingAd = false;
+            streamInfo.BackupRetryTimes.clear();
             streamInfo.RequestedAds.clear();
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
@@ -831,15 +836,16 @@
         };
         return gqlRequest(body, BackupTokensSignedOut);
     }
-    function gqlRequest(body, signedOut) {
-        if (!GQLDeviceID) {
-            GQLDeviceID = '';
-            const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
-            const dcharactersLength = dcharacters.length;
-            for (let i = 0; i < 32; i++) {
-                GQLDeviceID += dcharacters.charAt(Math.floor(Math.random() * dcharactersLength));
-            }
+    function randomDeviceId() {
+        const characters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+        let id = '';
+        for (let i = 0; i < 32; i++) {
+            id += characters.charAt(Math.floor(Math.random() * characters.length));
         }
+        return id;
+    }
+    function gqlRequest(body, signedOut) {
+        GQLDeviceID ||= randomDeviceId();
         let headers = {
             'Client-ID': ClientID,
             'X-Device-Id': GQLDeviceID,
@@ -851,13 +857,7 @@
         if (signedOut) {
             // What a signed-out viewer sends: no login, integrity token or session, and its own device ID.
             // The page sends this cross-origin without cookies, so leaving out the headers is enough.
-            if (!SignedOutDeviceID) {
-                SignedOutDeviceID = '';
-                const characters = 'abcdefghijklmnopqrstuvwxyz0123456789';
-                for (let i = 0; i < 32; i++) {
-                    SignedOutDeviceID += characters.charAt(Math.floor(Math.random() * characters.length));
-                }
-            }
+            SignedOutDeviceID ||= randomDeviceId();
             headers = {
                 'Client-ID': ClientID,
                 'X-Device-Id': SignedOutDeviceID,

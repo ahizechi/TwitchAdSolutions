@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      1.59
+// @version      1.60
 // @updateURL    https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -86,7 +86,6 @@
             const workerString = proto.toString();
             if (workerStringReinsert.some((x) => workerString.includes(x))) {
                 result.push(proto);
-            } else {
             }
             proto = Object.getPrototypeOf(proto);
         }
@@ -136,6 +135,7 @@
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
+                    ${randomDeviceId.toString()}
                     ${parseAttributes.toString()}
                     ${setStreamInfoUrls.toString()}
                     ${onFoundAd.toString()}
@@ -144,11 +144,11 @@
                     ${replaceServerTimeInM3u8.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${updateAdblockBannerForStream.toString()}
-                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
+                    const workerString = getWasmWorkerJs(${JSON.stringify(twitchBlobUrl)});
                     declareOptions(self);
-                    gql_device_id = ${gql_device_id ? "'" + gql_device_id + "'" : null};
-                    AuthorizationHeader = ${AuthorizationHeader ? "'" + AuthorizationHeader + "'" : undefined};
-                    ClientIntegrityHeader = ${ClientIntegrityHeader ? "'" + ClientIntegrityHeader + "'" : null};
+                    gql_device_id = ${JSON.stringify(gql_device_id || null)};
+                    AuthorizationHeader = ${JSON.stringify(AuthorizationHeader || undefined)};
+                    ClientIntegrityHeader = ${JSON.stringify(ClientIntegrityHeader || null)};
                     self.addEventListener('message', function(e) {
                         if (e.data.key == 'UboUpdateDeviceId') {
                             gql_device_id = e.data.value;
@@ -457,7 +457,7 @@
         }
         if (streamInfo.BackupEncodings && streamInfo.FirstVariantUrl) {
             const streamM3u8Url = streamInfo.FirstVariantUrl;
-            const streamM3u8Response = streamM3u8Url ? await realFetch(streamM3u8Url) : null;
+            const streamM3u8Response = await fetchBackup(realFetch, streamM3u8Url).catch(() => null);
             if (streamM3u8Response?.status == 200) {
                 const streamM3u8 = await streamM3u8Response.text();
                 if (streamM3u8 != null) {
@@ -466,7 +466,7 @@
                         streamInfo.IsMovingOffBackupEncodings = true;
                         streamInfo.BackupEncodings = null;
                         streamInfo.BackupEncodingsStatus.clear();
-                        clearBackupVariants(streamInfo);
+                        // The player keeps fetching the backup variants until it reloads, so they stay mapped (and stripped) until then
                         streamInfo.RequestedAds.clear();
                         streamInfo.BackupEncodingsPlayerTypeIndex = -1;
                         postMessage({key:'UboReloadPlayer'});
@@ -685,7 +685,6 @@
                                 IsMidroll: false,
                                 IsStrippingAdSegments: false,
                                 NumStrippedAdSegments: 0,
-                                UseFallbackStream: false,
                                 ChannelName: channelName,
                                 UsherParams: (new URL(url)).search,
                                 Urls: new Map(),
@@ -708,6 +707,7 @@
                             retainStreamInfo(streamInfo);
                         }
                         streamInfo.IsMovingOffBackupEncodings = false;
+                        if (!streamInfo.BackupEncodings) clearBackupVariants(streamInfo);
                         const updated = replaceServerTimeInM3u8(streamInfo.BackupEncodings || streamInfo.Encodings, getServerTimeFromM3u8(original));
                         streamInfo.UsherParams = new URL(url).search;
                         const cachedBase = new URL(streamInfo.EncodingsBaseUrl);
@@ -789,14 +789,16 @@
         };
         return gqlRequest(body, signedOut || OPT_BACKUP_TOKENS_SIGNED_OUT);
     }
-    function gqlRequest(body, signedOut) {
-        if (!gql_device_id) {
-            gql_device_id = '';
-            const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-            for (let i = 0; i < 32; i += 1) {
-                gql_device_id += chars.charAt(Math.floor(Math.random() * chars.length));
-            }
+    function randomDeviceId() {
+        const characters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+        let id = '';
+        for (let i = 0; i < 32; i++) {
+            id += characters.charAt(Math.floor(Math.random() * characters.length));
         }
+        return id;
+    }
+    function gqlRequest(body, signedOut) {
+        gql_device_id ||= randomDeviceId();
         let headers = {
             'Client-Id': CLIENT_ID,
             'X-Device-Id': gql_device_id,
@@ -806,13 +808,7 @@
         if (signedOut) {
             // What a signed-out viewer sends: no login or integrity token, and its own device ID.
             // The page sends this cross-origin without cookies, so leaving out the headers is enough.
-            if (!SignedOutDeviceID) {
-                SignedOutDeviceID = '';
-                const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-                for (let i = 0; i < 32; i += 1) {
-                    SignedOutDeviceID += chars.charAt(Math.floor(Math.random() * chars.length));
-                }
-            }
+            SignedOutDeviceID ||= randomDeviceId();
             headers = {
                 'Client-Id': CLIENT_ID,
                 'X-Device-Id': SignedOutDeviceID
