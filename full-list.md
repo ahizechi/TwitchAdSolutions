@@ -35,8 +35,8 @@
 - https://greasyfork.org/en/scripts/371186-twitch-mute-ads-and-optionally-hide-them/code
   - Mute ads and optionally hide them (tweak the settings at the top of the script).
 - `vaft` - [userscript](https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js)
-  - Switches to an ad-free copy of the stream during ads, at full quality where possible.
-  - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found).
+  - Plays live video from a signed-out viewer of the same stream in place of each ad segment, at your quality.
+  - If no viewer has ad-free video it removes ad segments (no playback until ad-free video is found).
 - `video-swap-new` - [userscript](https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/video-swap-new/video-swap-new.user.js)
   - Switches the whole player to an ad-free copy of the stream during ads.
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found).

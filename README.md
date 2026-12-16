@@ -2,9 +2,10 @@
 
 **Watch Twitch streams without sitting through ad breaks.**
 
-A free script for Twitch in your desktop browser. When an ad break starts, it switches your player to an ad-free
-copy of the same stream, then switches back when the break ends. If Twitch has no ad-free copy to give, it cuts the
-ad out instead. Everything runs in your browser: no account, no proxy, nothing to sign up for.
+A free script for Twitch in your desktop browser. It keeps ads off your screen. When Twitch gives you an ad that
+other viewers aren't getting, your stream keeps playing: each piece of the ad is swapped for the live video of the
+same moment. When no ad-free video exists, it blocks the ad and waits for the stream to come back.
+Everything runs in your browser: no account, no proxy, nothing to sign up for.
 
 ## Install
 
@@ -34,17 +35,24 @@ stopped being updated in March 2026. Open the install link above and your usersc
 
 There's nothing to set up. Watch Twitch as usual.
 
-- **When an ad break starts,** the stream keeps playing from an ad-free copy at full quality. Now and then the only
-  clean copy is 360p, and you'll watch at that until the break ends.
-- **If there's no clean copy,** the ad stays blocked and the player shows **Ads blocked - waiting for ad-free
-  video**. The stream comes back by itself, at the latest when the break ends.
-- **When the break ends,** the player reloads for a moment and goes back to your quality and volume.
+- **When you open a channel,** Twitch starts every new viewer with an ad. VAFT gets ahead of it: while you're on
+  Twitch, it opens the channel you're watching and the live channels in your sidebar and on the page as a
+  signed-out viewer in the background. By the time you click one, that viewer's ad is over and its live video
+  takes the place of yours. The same happens if Twitch gives you an ad of your own while you watch: the stream
+  keeps playing at your quality, and the player doesn't reload or switch to another stream.
+- **When a channel runs an ad break for all its viewers,** usually up to three minutes, Twitch sends the ad to
+  everyone, so there is no ad-free video of those minutes. The ad stays blocked, the player shows **Ads blocked -
+  waiting for ad-free video**, and the stream comes back by itself when the break ends.
+- **The first channel you open** after arriving at Twitch, or one you click within a minute of it appearing on the
+  page, can wait the same way, usually for under a minute.
 - **If the stream freezes** while it still has video to play, the script pauses and resumes it for you.
 
 Good to know:
 
 - Use one Twitch ad blocker at a time.
 - The Twitch mobile site and apps aren't supported.
+- It works on live streams. A past broadcast, such as the one that plays on an offline channel's page, can still
+  show Twitch's ad break.
 - If VAFT doesn't work well for you, try video-swap-new instead (install one, not both):
 
 | Script | When to use it | Install |
@@ -78,9 +86,10 @@ may warn that the update URL changed; that's expected.
 
 ## Privacy
 
-The script runs only on twitch.tv and only talks to Twitch. To find an ad-free copy, it asks Twitch for the stream
-the way a signed-out viewer would, so those requests aren't tied to your account. It doesn't collect or send
-anything about you.
+The script runs only on twitch.tv and only talks to Twitch. To get ad-free video, it opens streams the way a
+signed-out viewer would, so those requests aren't tied to your account. VAFT does this ahead of time for up to 12
+live channels linked on the page you're on: it reads their playlists, downloads no video until you watch, and keeps
+the list in your browser for 15 minutes. It doesn't collect or send anything about you.
 
 ## Uninstall
 

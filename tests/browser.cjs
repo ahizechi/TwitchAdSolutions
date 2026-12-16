@@ -181,15 +181,23 @@ globalThis.localStorage = Object.freeze({
     removeItem(key) { preferences.delete(key); }
 });
 
+// A backup viewer gets a random playback session and cache key, so routes also match without them.
+function withoutViewerParams(address) {
+    const url = new URL(address);
+    url.searchParams.delete('play_session_id');
+    url.searchParams.delete('p');
+    return url.href;
+}
 function route(url, body, init = {}) {
     const address = new URL(url, location.href).href;
     inputRoutes.set(address, { body, init });
+    inputRoutes.set('viewer:' + withoutViewerParams(address), { body, init });
 }
 globalThis.fetch = async (input, init) => {
     const request = new FakeRequest(input, init);
     requests.push({ url: request.url, headers: Object.fromEntries(request.headers), body: request.body });
     if (request.url.startsWith('data:')) return new Response('generated media');
-    const match = inputRoutes.get(request.url);
+    const match = inputRoutes.get(request.url) ?? inputRoutes.get('viewer:' + withoutViewerParams(request.url));
     if (!match) throw new Error('No fake route for ' + request.url);
     if (match.init.networkError) throw new Error(match.init.networkError);
     if (match.init.hang) return new Promise(() => {});

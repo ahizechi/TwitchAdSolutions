@@ -10,6 +10,14 @@ const adMedia = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad",X-TV-TWITCH-AD-URL="
 
 function json(value) { return JSON.stringify(value); }
 
+// A media playlist of [second, title, uri] segments, two seconds each, as Twitch sends them: every segment has
+// its time, ad segments are not titled 'live' and a break brings the stitched-ad marker.
+function timedMedia(segments, { marker = segments.some(([, title]) => title !== 'live') } = {}) {
+    return '#EXTM3U\n'
+        + (marker ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-12T16:00:00.000Z",X-TV-TWITCH-AD-URL="https://tracking.invalid/ad"\n' : '')
+        + segments.map(([second, title, uri]) => '#EXT-X-PROGRAM-DATE-TIME:2026-12-12T16:00:' + String(second).padStart(2, '0') + '.000Z\n#EXTINF:2.000,' + title + '\n' + uri + '\n').join('');
+}
+
 function masterPlaylist(uri, { codecs = true } = {}) {
     return '#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID="FIXTURE",VALUE="ok"\n'
         + '#EXT-X-TWITCH-INFO:SERVER-TIME="20.0"\n'
@@ -38,7 +46,6 @@ function setBackupTypes(worker, types) {
     worker.run(`
         if (typeof BackupPlayerTypes !== 'undefined') {
             BackupPlayerTypes = ${json(types)};
-            PlayerReloadMinimalRequestsTime = 0;
         } else OPT_BACKUP_PLAYER_TYPES = ${json(types)};
     `);
 }
@@ -47,6 +54,36 @@ function tokenResponse(signature) {
     return `graphQLResponse = {status: 200, body: JSON.stringify({data: {
         streamPlaybackAccessToken: {signature: ${json(signature)}, value: ${json(signature)}}
     }})};`;
+}
+
+const standbyKey = 'twitchAdSolutionsStandby';
+
+// Lets the page's pending requests and the timers they set finish.
+async function settle() {
+    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
+// A page whose player has loaded once, which links to the given channel paths, and where every channel opens.
+function standbyPage(source, path, links) {
+    const page = loadScript(source, path);
+    page.run(`new Worker('blob:https://www.twitch.tv/player-fixture');
+        AuthorizationHeader = 'OAuth fixture-login';
+        window.innerHeight = 800;
+        document.querySelectorAll = () => ${json(links)}.map(([href, top]) => ({
+            getAttribute: () => href, querySelector: () => null, getBoundingClientRect: () => ({top, bottom: top + 40})
+        }));
+        route(${json(gqlUrl)}, JSON.stringify({data: {streamPlaybackAccessToken: {signature: 'standby', value: 'standby'}}}));`);
+    for (const [href] of links) {
+        const channel = href.slice(1);
+        fixture(page, 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&sig=standby&token=standby',
+            masterPlaylist(host + '/' + channel + '.m3u8'));
+        fixture(page, host + '/' + channel + '.m3u8', plainMedia);
+    }
+    return page;
+}
+
+function playerOpens(page, channel) {
+    page.run(`capturedWorkers[0].emit('message', {key: 'PlayerStream', value: {channel: ${json(channel)}, usherParams: '?allow_source=true', v2: false}})`);
 }
 
 const cases = [
@@ -58,8 +95,8 @@ const cases = [
                 ${tokenResponse('signed-out')}`);
             setBackupTypes(worker, ['site-IOS']);
             fixture(worker, `${masterUrl}&sig=signed-out&token=signed-out&player_type=site`, masterPlaylist(host + '/backup.m3u8'));
-            fixture(worker, host + '/backup.m3u8', plainMedia.replace('live.ts', 'backup.ts'));
-            fixture(worker, mediaUrl, adMedia);
+            fixture(worker, host + '/backup.m3u8', timedMedia([[0, 'live', host + '/backup.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon', host + '/main-ad.ts']]));
             const swapped = await worker.run(`fetch(${json(mediaUrl)})`);
             assert.match(await swapped.text(), /backup\.ts/, 'the ad-free backup stream replaces the ad');
             const request = worker.evaluate("workerMessages.find(m => m.key === 'FetchRequest').value");
@@ -120,36 +157,104 @@ const cases = [
         },
     },
     {
-        name: 'waits before asking again for a backup stream that also had ads',
+        name: 'keeps a backup viewer through an ad of its own and uses its live video afterwards',
         only: 'vaft',
         async run(source, path) {
             const { worker } = await playback(source, path);
-            const adOnly = segment => adMedia.replace('#EXTINF:1,live\n' + host + '/live.ts', '#EXTINF:1,Amazon\n' + host + '/' + segment);
             worker.run(tokenResponse('with-ads'));
-            setBackupTypes(worker, ['site', 'popout']);
-            for (const suffix of ['', '&player_type=site']) {
-                fixture(worker, `${masterUrl}&sig=with-ads&token=with-ads${suffix}`, masterPlaylist(host + '/backup.m3u8'));
-            }
-            fixture(worker, host + '/backup.m3u8', adOnly('backup-ad.ts'));
-            fixture(worker, mediaUrl, adOnly('main-ad.ts'));
-            for (const segment of ['backup-ad.ts', 'main-ad.ts']) fixture(worker, host + '/' + segment, 'advert');
-            const requests = () => worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest').length");
+            setBackupTypes(worker, ['site']);
+            fixture(worker, `${masterUrl}&sig=with-ads&token=with-ads`, masterPlaylist(host + '/backup.m3u8'));
+            fixture(worker, host + '/backup.m3u8', timedMedia([[0, 'Amazon|2', host + '/backup-ad-0.ts'], [2, 'Amazon|2', host + '/backup-ad-2.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon|1', host + '/main-ad-0.ts'], [2, 'Amazon|1', host + '/main-ad-2.ts']]));
+            for (const segment of ['backup-ad-0.ts', 'backup-ad-2.ts', 'main-ad-0.ts', 'main-ad-2.ts']) fixture(worker, host + '/' + segment, 'advert');
+            const viewersOpened = () => worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest').length");
             const playedSegments = async () => {
                 const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
                 const segments = playlist.split('\n').filter(line => line.endsWith('.ts'));
-                return Promise.all(segments.map(async segment => (await worker.run(`fetch(${json(segment)})`)).text()));
+                return { segments, bodies: await Promise.all(segments.map(async segment => (await worker.run(`fetch(${json(segment)})`)).text())) };
             };
-            assert.ok(!(await playedSegments()).includes('advert'));
-            assert.equal(requests(), 2, 'each backup type is asked once');
+            assert.ok(!(await playedSegments()).bodies.includes('advert'), 'neither viewer\'s ad is played');
+            assert.equal(viewersOpened(), 1);
+            fixture(worker, host + '/backup.m3u8', timedMedia([[2, 'Amazon|2', host + '/backup-ad-2.ts'], [4, 'live', host + '/backup-4.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[2, 'Amazon|1', host + '/main-ad-2.ts'], [4, 'Amazon|1', host + '/main-ad-4.ts']]));
+            fixture(worker, host + '/main-ad-4.ts', 'advert');
+            fixture(worker, host + '/backup-4.ts', 'live video');
             worker.run('advance(2000)');
-            assert.ok(!(await playedSegments()).includes('advert'), 'ads stay blocked while backups wait');
-            assert.equal(requests(), 2, 'a backup with ads is not asked again on the next refresh');
-            worker.run('advance(3000)');
-            await playedSegments();
-            assert.equal(requests(), 4, 'the backups are checked again later in the same break');
-            worker.run('advance(2000)');
-            await playedSegments();
-            assert.equal(requests(), 4, 'they wait again after that check');
+            const after = await playedSegments();
+            assert.ok(after.segments.includes(host + '/backup-4.ts'), 'the same viewer\'s live video plays once its ad ends');
+            assert.ok(!after.bodies.includes('advert'));
+            assert.equal(viewersOpened(), 1, 'no new viewer, which would start with a preroll of its own');
+        },
+    },
+    {
+        name: 'plays the live video of another viewer in place of each ad segment',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(tokenResponse('viewer'));
+            setBackupTypes(worker, ['site']);
+            fixture(worker, `${masterUrl}&sig=viewer&token=viewer`, masterPlaylist(host + '/viewer.m3u8'));
+            fixture(worker, host + '/viewer.m3u8', timedMedia([[0, 'live', host + '/viewer-0.ts'], [2, 'live', host + '/viewer-2.ts'], [4, 'live', host + '/viewer-4.ts']]));
+            for (const segment of ['main-ad-2.ts', 'main-ad-4.ts']) fixture(worker, host + '/' + segment, 'advert');
+            fixture(worker, host + '/viewer-2.ts', 'live video');
+            fixture(worker, mediaUrl, timedMedia([[0, 'live', host + '/main-0.ts'], [2, 'Amazon|1', host + '/main-ad-2.ts'], [4, 'Amazon|1', host + '/main-ad-4.ts']])
+                + '#EXT-X-TWITCH-PREFETCH:' + host + '/main-ad-6.ts\n');
+            const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            const segments = playlist.split('\n').filter(line => line.endsWith('.ts'));
+            assert.deepEqual(segments, [host + '/main-0.ts', host + '/viewer-2.ts', host + '/viewer-4.ts'], 'the player keeps its own live segment and gets live video for the ad time');
+            assert.ok(!playlist.includes('stitched'), 'no ad marker is left to show the ad overlay');
+            assert.ok(!playlist.includes('PREFETCH'), 'the player does not prefetch its own next ad segment');
+            assert.equal(await (await worker.run(`fetch(${json(host + '/viewer-2.ts')})`)).text(), 'live video');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), false, 'nothing is waiting');
+            fixture(worker, mediaUrl, timedMedia([[6, 'live', host + '/main-6.ts']]));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.ok(!worker.evaluate('workerMessages').some(message => message.key === 'ReloadPlayer'), 'the player stays on its stream after the break');
+        },
+    },
+    {
+        name: 'blocks ad segments that no other viewer has live video for',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(tokenResponse('partial'));
+            setBackupTypes(worker, ['site']);
+            fixture(worker, `${masterUrl}&sig=partial&token=partial`, masterPlaylist(host + '/partial.m3u8'));
+            fixture(worker, host + '/partial.m3u8', timedMedia([[0, 'live', host + '/viewer-0.ts'], [2, 'Amazon|2', host + '/viewer-ad-2.ts']]));
+            fixture(worker, host + '/main-ad-2.ts', 'advert');
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon|1', host + '/main-ad-0.ts'], [2, 'Amazon|1', host + '/main-ad-2.ts']]));
+            const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            assert.ok(playlist.includes(host + '/viewer-0.ts'), 'covered ad time gets live video');
+            assert.notEqual(await (await worker.run(`fetch(${json(host + '/main-ad-2.ts')})`)).text(), 'advert', 'uncovered ad time stays blocked');
+            assert.ok(!playlist.includes('viewer-ad-2.ts'), 'the other viewer\'s ad is not used');
+            assert.ok(!playlist.includes('stitched'), 'no ad marker reaches the player, which would show Twitch\'s ad overlay');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), true, 'the newest segment is blocked, so the player is waiting');
+        },
+    },
+    {
+        name: 'opens each backup as a separate viewer',
+        only: 'vaft',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const worker = loadWorker(page);
+            const playerMaster = masterUrl + '&play_session_id=player-session&p=1&acmb=player-context';
+            fixture(worker, playerMaster, masterPlaylist(mediaUrl));
+            fixture(worker, mediaUrl, plainMedia);
+            await worker.run(`fetch(${json(playerMaster)})`);
+            worker.run(tokenResponse('separate'));
+            setBackupTypes(worker, ['site', 'popout']);
+            fixture(worker, `${masterUrl}&sig=separate&token=separate`, masterPlaylist(host + '/separate.m3u8'));
+            fixture(worker, host + '/separate.m3u8', timedMedia([[0, 'live', host + '/viewer-0.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon|1', host + '/main-ad-0.ts']]));
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            const usher = worker.evaluate('requests').map(request => new URL(request.url)).filter(url => url.searchParams.get('sig') === 'separate');
+            assert.equal(usher.length, 2);
+            for (const url of usher) {
+                assert.notEqual(url.searchParams.get('play_session_id'), 'player-session', 'not the player\'s playback session');
+                assert.equal(url.searchParams.get('acmb'), null, 'not the player\'s ad context');
+            }
+            assert.notEqual(usher[0].searchParams.get('play_session_id'), usher[1].searchParams.get('play_session_id'));
+            const devices = worker.evaluate("workerMessages.filter(m => m.key === 'FetchRequest')").map(m => m.value.options.headers['X-Device-Id']);
+            assert.equal(new Set(devices).size, 2, 'each backup viewer has its own device ID');
         },
     },
     {
@@ -460,7 +565,6 @@ const cases = [
 
             const backup = (await playback(source, path)).worker;
             backup.run(`
-                if (typeof PlayerReloadMinimalRequestsTime !== 'undefined') PlayerReloadMinimalRequestsTime = 0;
                 graphQLResponse = {status: 200, body: JSON.stringify({
                     data: {streamPlaybackAccessToken: {signature: 'dummy-sig', value: 'dummy-token'}}
                 })};
@@ -469,8 +573,8 @@ const cases = [
             const backupRelative = './fixture/backup-quality.m3u8?sig=dummy';
             const backupUrl = 'https://usher.ttvnw.net/api/channel/hls/fixture/backup-quality.m3u8?sig=dummy';
             fixture(backup, backupMaster, masterPlaylist(backupRelative));
-            fixture(backup, backupUrl, '#EXTM3U\n#EXTINF:1,live\n./segment.ts\n');
-            fixture(backup, mediaUrl, adMedia);
+            fixture(backup, backupUrl, timedMedia([[0, 'live', './segment.ts']]));
+            fixture(backup, mediaUrl, timedMedia([[0, 'Amazon', host + '/main-ad.ts']]));
             const switched = await outcome(backup.run(`fetch(${json(mediaUrl)})`));
             assert.equal(switched.state, 'fulfilled', 'backup stream still serves media');
             assert.equal(switched.value.url, mediaUrl);
@@ -591,7 +695,6 @@ const cases = [
             stalled.run(`
                 if (typeof BackupPlayerTypes !== 'undefined') {
                     BackupPlayerTypes = ['fixture'];
-                    PlayerReloadMinimalRequestsTime = 0;
                 } else OPT_BACKUP_PLAYER_TYPES = ['fixture'];
             `);
             const request = stalled.run(`fetch(${json(mediaUrl)})`);
@@ -600,6 +703,228 @@ const cases = [
             assert.equal((await outcome(request)).state, 'fulfilled', 'timed-out relay leaves playback with a playlist');
             assert.equal(stalled.run('pendingFetchRequests.size'), 0);
 
+        },
+    },
+    {
+        name: 'plays live video from a standby viewer while every new viewer has an ad',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run(tokenResponse('fresh'));
+            setBackupTypes(worker, ['site']);
+            fixture(worker, `${masterUrl}&sig=fresh&token=fresh`, masterPlaylist(host + '/fresh.m3u8'));
+            fixture(worker, host + '/fresh.m3u8', timedMedia([[0, 'Amazon|2', host + '/fresh-ad-0.ts'], [2, 'Amazon|2', host + '/fresh-ad-2.ts']]));
+            fixture(worker, host + '/standby.m3u8', timedMedia([[0, 'live', host + '/standby-0.ts'], [2, 'live', host + '/standby-2.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon|1', host + '/main-ad-0.ts'], [2, 'Amazon|1', host + '/main-ad-2.ts']]));
+            for (const segment of ['fresh-ad-0.ts', 'fresh-ad-2.ts', 'main-ad-0.ts', 'main-ad-2.ts']) fixture(worker, host + '/' + segment, 'advert');
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+            const text = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            assert.match(text, /standby-0\.ts[^]*standby-2\.ts/, 'the standby viewer supplies the live video from the first playlist');
+            assert.doesNotMatch(text, /main-ad|fresh-ad/);
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), false, 'nothing is left to wait for');
+        },
+    },
+    {
+        name: 'holds back ad segments that run ahead of the live video of another viewer',
+        only: 'vaft',
+        async run(source, path) {
+            // A preroll opens with several ad segments at once, so its newest ones are ahead of the live stream.
+            const { worker } = await playback(source, path);
+            setBackupTypes(worker, []);
+            const ads = seconds => seconds.map(second => [second, 'Amazon|1', host + '/main-ad-' + second + '.ts']);
+            const live = seconds => seconds.map(second => [second, 'live', host + '/standby-' + second + '.ts']);
+            const read = async () => (await (await worker.run(`fetch(${json(mediaUrl)})`)).text()).split('\n').filter(line => line.endsWith('.ts')).map(line => line.slice(host.length + 1));
+            for (const second of [10, 12, 14, 16, 18]) fixture(worker, host + '/main-ad-' + second + '.ts', 'advert');
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+
+            fixture(worker, host + '/standby.m3u8', timedMedia(live([6, 8, 10])));
+            fixture(worker, mediaUrl, timedMedia(ads([10, 12, 14, 16])));
+            assert.deepEqual(await read(), ['standby-10.ts'], 'the player gets the segment that has live video and not yet the ones ahead of it');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), false, 'nothing is blocked, so no waiting state');
+
+            fixture(worker, host + '/standby.m3u8', timedMedia(live([8, 10, 12])));
+            fixture(worker, mediaUrl, timedMedia(ads([10, 12, 14, 16, 18])));
+            assert.deepEqual(await read(), ['standby-10.ts', 'standby-12.ts'], 'each held segment arrives with its live video');
+
+            fixture(worker, host + '/standby.m3u8', timedMedia(live([14, 16, 18, 20])));
+            fixture(worker, mediaUrl, timedMedia([...ads([10, 12, 14, 16, 18]), [20, 'live', host + '/main-20.ts']], { marker: false }));
+            assert.deepEqual(await read(), ['main-ad-10.ts', 'main-ad-12.ts', 'main-ad-14.ts', 'main-ad-16.ts', 'main-ad-18.ts', 'main-20.ts'], 'after the break the player has its own playlist again');
+        },
+    },
+    {
+        name: 'keeps one blocked segment in the playlist when every ad segment is ahead of the live video',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            setBackupTypes(worker, []);
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+            fixture(worker, host + '/main-ad-10.ts', 'advert');
+            fixture(worker, host + '/standby.m3u8', timedMedia([[4, 'live', host + '/standby-4.ts'], [6, 'live', host + '/standby-6.ts']]));
+            fixture(worker, mediaUrl, timedMedia([10, 12, 14].map(second => [second, 'Amazon|1', host + '/main-ad-' + second + '.ts'])));
+            const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            assert.deepEqual(playlist.split('\n').filter(line => line.endsWith('.ts')), [host + '/main-ad-10.ts'], 'a playlist without segments would stop the player');
+            assert.notEqual(await (await worker.run(`fetch(${json(host + '/main-ad-10.ts')})`)).text(), 'advert');
+        },
+    },
+    {
+        name: 'holds back only the ad segments after the last live segment of the player',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            setBackupTypes(worker, []);
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+            fixture(worker, host + '/standby.m3u8', timedMedia([[6, 'live', host + '/standby-6.ts'], [8, 'live', host + '/standby-8.ts']]));
+            fixture(worker, mediaUrl, timedMedia([[10, 'Amazon|1', host + '/main-ad-10.ts'], [12, 'live', host + '/main-12.ts'], [14, 'Amazon|1', host + '/main-ad-14.ts']]));
+            const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            assert.deepEqual(playlist.split('\n').filter(line => line.endsWith('.ts')), [host + '/main-ad-10.ts', host + '/main-12.ts']);
+        },
+    },
+    {
+        name: 'blocks ad segments when the live video of another viewer is not following',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            setBackupTypes(worker, []);
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+            const ads = [10, 12, 14, 16, 18, 20, 22, 24].map(second => [second, 'Amazon|1', host + '/main-ad-' + second + '.ts']);
+            fixture(worker, host + '/main-ad-24.ts', 'advert');
+            fixture(worker, host + '/standby.m3u8', timedMedia([[8, 'live', host + '/standby-8.ts'], [10, 'live', host + '/standby-10.ts']]));
+            fixture(worker, mediaUrl, timedMedia(ads));
+            const playlist = await (await worker.run(`fetch(${json(mediaUrl)})`)).text();
+            assert.ok(playlist.includes('main-ad-24.ts'), 'a playlist this far ahead of the other viewer is not held back');
+            assert.notEqual(await (await worker.run(`fetch(${json(host + '/main-ad-24.ts')})`)).text(), 'advert');
+            assert.equal(worker.run('StreamInfos.test.IsStrippingAdSegments'), true, 'the player is waiting');
+        },
+    },
+    {
+        name: 'stops asking a standby viewer whose playlist is gone',
+        only: 'vaft',
+        async run(source, path) {
+            const { worker } = await playback(source, path);
+            worker.run("graphQLResponse = {status: 503, body: '{}'};");
+            setBackupTypes(worker, ['site']);
+            fixture(worker, host + '/standby.m3u8', '', { status: 404 });
+            fixture(worker, mediaUrl, timedMedia([[0, 'Amazon|1', host + '/main-ad-0.ts']]));
+            fixture(worker, host + '/main-ad-0.ts', 'advert');
+            worker.run(`dispatch('message', {key: 'StandbyViewers', value: {test: [{Opened: Date.now() - 120000, EncodingsM3U8: ${json(masterPlaylist(host + '/standby.m3u8'))}}]}})`);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            await worker.run(`fetch(${json(mediaUrl)})`);
+            assert.equal(worker.evaluate("requests.filter(request => request.url.endsWith('/standby.m3u8')).length"), 1);
+            assert.notEqual(await (await worker.run(`fetch(${json(host + '/main-ad-0.ts')})`)).text(), 'advert', 'the ad stays blocked');
+        },
+    },
+    {
+        name: 'tells the page which stream the player opened without the token of the player',
+        only: 'vaft',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const worker = loadWorker(page);
+            const url = 'https://usher.ttvnw.net/api/channel/hls/test.m3u8?allow_source=true&sig=player-sig&token=player-token&play_session_id=player-session&p=123&acmb=player-context';
+            fixture(worker, url, masterPlaylist(mediaUrl));
+            fixture(worker, mediaUrl, plainMedia);
+            await worker.run(`fetch(${json(url)})`);
+            assert.deepEqual(worker.evaluate("workerMessages.find(message => message.key === 'PlayerStream')"),
+                { key: 'PlayerStream', value: { channel: 'test', usherParams: '?allow_source=true', v2: false } });
+        },
+    },
+    {
+        name: 'opens signed-out standby viewers for the watched channel and the channels in view',
+        only: 'vaft',
+        async run(source, path) {
+            const page = standbyPage(source, path, [['/watched', 0], ['/sidebar', 100], ['/videos/123', 150], ['/card', 300], ['/below', 2000]]);
+            playerOpens(page, 'watched');
+            await settle();
+            page.run('advance(StandbyCheckDelay)');
+            await settle();
+            const tokens = page.evaluate(`requests.filter(request => request.url === ${json(gqlUrl)})`);
+            assert.deepEqual(tokens.map(request => JSON.parse(request.body).variables.login).sort(), ['card', 'sidebar', 'watched']);
+            for (const request of tokens) {
+                assert.ok(!('authorization' in request.headers), 'a standby viewer is not tied to the login');
+                assert.ok(request.headers['x-device-id'], 'each standby viewer has a device ID of its own');
+            }
+            assert.equal(new Set(tokens.map(request => request.headers['x-device-id'])).size, 3);
+            for (const channel of ['watched', 'sidebar', 'card']) {
+                assert.equal(page.evaluate(`requests.filter(request => request.url === ${json(host + '/' + channel + '.m3u8')}).length`), 1,
+                    'the first playlist read starts the preroll of the viewer, so it is over when the player needs the viewer');
+            }
+            const stored = JSON.parse(page.run(`localStorage.getItem(${json(standbyKey)})`));
+            assert.deepEqual(Object.keys(stored.Viewers).sort(), ['card', 'sidebar', 'watched']);
+            assert.match(stored.Viewers.card[0].EncodingsM3U8, /card\.m3u8/);
+            assert.doesNotMatch(JSON.stringify(stored), /fixture-login/);
+            const sent = page.evaluate("Object.assign({}, ...capturedWorkers[0].messages.filter(message => message.key === 'StandbyViewers').map(message => message.value))");
+            assert.deepEqual(sent, stored.Viewers, 'the player worker has every standby viewer');
+        },
+    },
+    {
+        name: 'opens no standby viewer before a player has loaded',
+        only: 'vaft',
+        async run(source, path) {
+            const page = standbyPage(source, path, [['/sidebar', 100]]);
+            page.run('advance(StandbyCheckDelay * 3)');
+            await settle();
+            assert.equal(page.evaluate('requests.length'), 0);
+        },
+    },
+    {
+        name: 'opens the next standby viewer of a channel when it is due and forgets the old ones',
+        only: 'vaft',
+        async run(source, path) {
+            const page = standbyPage(source, path, [['/sidebar', 100]]);
+            playerOpens(page, 'sidebar');
+            await settle();
+            const viewers = () => loadWorker(page).evaluate('StandbyViewers.sidebar');
+            const first = viewers()[0].Opened;
+            page.run('advance(StandbyRenewDelay - StandbyCheckDelay)');
+            await settle();
+            assert.equal(viewers().length, 1, 'one viewer is enough until the next is due');
+            page.run('advance(StandbyCheckDelay * 2)');
+            await settle();
+            assert.equal(viewers().length, 2, 'the earlier viewer stays while the new one has its preroll');
+            page.run('advance(StandbyMaxAge - StandbyRenewDelay)');
+            assert.deepEqual(viewers().map(viewer => viewer.Opened > first), [true], 'a viewer past its useful age is forgotten');
+        },
+    },
+    {
+        name: 'waits before opening a standby viewer again for a channel that did not open',
+        only: 'vaft',
+        async run(source, path) {
+            const page = standbyPage(source, path, [['/offline', 100]]);
+            fixture(page, 'https://usher.ttvnw.net/api/channel/hls/offline.m3u8?allow_source=true&sig=standby&token=standby', '', { status: 404 });
+            playerOpens(page, 'offline');
+            await settle();
+            page.run('advance(StandbyCheckDelay * 3)');
+            await settle();
+            assert.equal(page.evaluate(`requests.filter(request => request.url === ${json(gqlUrl)}).length`), 1);
+            page.run('advance(StandbyRenewDelay)');
+            await settle();
+            page.run('advance(StandbyCheckDelay)');
+            await settle();
+            assert.equal(page.evaluate(`requests.filter(request => request.url === ${json(gqlUrl)}).length`), 2);
+        },
+    },
+    {
+        name: 'does not keep a standby viewer whose first playlist could not be read',
+        only: 'vaft',
+        async run(source, path) {
+            const page = standbyPage(source, path, [['/unread', 100]]);
+            fixture(page, host + '/unread.m3u8', '', { status: 404 });
+            playerOpens(page, 'unread');
+            await settle();
+            assert.deepEqual(loadWorker(page).evaluate('StandbyViewers'), {});
+        },
+    },
+    {
+        name: 'hands stored standby viewers to a new player worker',
+        only: 'vaft',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            page.run(`localStorage.setItem(${json(standbyKey)}, JSON.stringify({UsherParams: '?allow_source=true', V2API: false, Viewers: {
+                recent: [{Opened: Date.now() - 60000, EncodingsM3U8: 'recent-master'}],
+                old: [{Opened: Date.now() - StandbyMaxAge - 1000, EncodingsM3U8: 'old-master'}]
+            }}))`);
+            assert.deepEqual(loadWorker(page).evaluate('StandbyViewers'), { recent: [{ Opened: page.run('Date.now()') - 60000, EncodingsM3U8: 'recent-master' }] });
+            page.run(`localStorage.setItem(${json(standbyKey)}, '{"Viewers": {"damaged": [null, 3], "broken": 5}, "UsherParams": 7}')`);
+            assert.deepEqual(loadWorker(page).evaluate('StandbyViewers'), {}, 'a damaged store starts empty');
         },
     },
     {

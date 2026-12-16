@@ -15,9 +15,16 @@ problems are already fixed in the newest version.
 
 ## The player shows a loading wheel or black screen during an ad
 
-The **Ads blocked - waiting for ad-free video** banner means Twitch had no ad-free copy of the stream to give, so the
+The **Ads blocked - waiting for ad-free video** banner means there was no ad-free video for that moment, so the
 script is holding back the ad. The video can stay black or keep loading until the break ends; it comes back by
 itself. Older versions called this `Blocking ads (stripping)`.
+
+With VAFT there are two times you'll see it:
+
+- **A channel's ad break for all its viewers,** usually up to three minutes. Twitch sends that ad to every viewer,
+  so no ad-free video of those minutes exists and the script waits for the break to end.
+- **The first channel you open** after arriving at Twitch, for up to about a minute. Channels you open after that
+  from the sidebar or the page start straight away.
 
 If it's still stuck after the break, reload Twitch.
 
