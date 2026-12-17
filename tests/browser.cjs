@@ -201,7 +201,10 @@ globalThis.fetch = async (input, init) => {
     if (!match) throw new Error('No fake route for ' + request.url);
     if (match.init.networkError) throw new Error(match.init.networkError);
     if (match.init.hang) return new Promise(() => {});
-    return new Response(match.body, { url: request.url, type: 'basic', ...match.init });
+    // A list of bodies answers successive requests in order; the last one repeats.
+    const body = Array.isArray(match.body) ? (match.body.length > 1 ? match.body.shift() : match.body[0]) : match.body;
+    if (body?.networkError) throw new Error(body.networkError);
+    return new Response(body, { url: request.url, type: 'basic', ...match.init });
 };
 
 function installPlayer() {

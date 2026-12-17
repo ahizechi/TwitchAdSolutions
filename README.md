@@ -51,8 +51,8 @@ Good to know:
 
 - Use one Twitch ad blocker at a time.
 - The Twitch mobile site and apps aren't supported.
-- It works on live streams. A past broadcast, such as the one that plays on an offline channel's page, can still
-  show Twitch's ad break.
+- Past broadcasts play without Twitch's ad breaks too, including the one that plays on an offline channel's
+  page.
 - If VAFT doesn't work well for you, try video-swap-new instead (install one, not both):
 
 | Script | When to use it | Install |

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      38.0.0
+// @version      38.1.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/ahizechi/TwitchAdSolutions/master/vaft/vaft.user.js
@@ -1354,6 +1354,66 @@
         }
         renewStandbyViewers();
     }
+    // Ad breaks that are not stitched into the video come from the page: the player asks Twitch whether it may
+    // show one, then fetches and plays it over the video. It fetches nothing when the answer carries a reason to
+    // decline, which is how Twitch exempts viewers itself.
+    async function declineClientAds(response, operations) {
+        try {
+            const answers = await response.clone().json();
+            const list = Array.isArray(answers) ? answers : [answers];
+            let declined = false;
+            operations.forEach((operation, index) => {
+                const state = operation?.operationName === 'VideoAdRequestDecline' && list[index]?.data?.adContext?.declineState;
+                if (state && !state.reason) {
+                    state.shouldDecline = true;
+                    state.reason = 'reason_channeladfree';
+                    declined = true;
+                }
+            });
+            return declined ? withAnswers(response, answers) : response;
+        } catch {
+            return response;
+        }
+    }
+    function withAnswers(response, answers) {
+        const headers = new Headers(response.headers);
+        headers.delete('content-encoding');
+        headers.delete('content-length');
+        return new Response(JSON.stringify(answers), {status: response.status, statusText: response.statusText, headers});
+    }
+    function pastBroadcastToken(answer) {
+        try {
+            return JSON.parse(answer.data.videoPlaybackAccessToken.value);
+        } catch {
+            return null;
+        }
+    }
+    // Twitch may pick a signed-in viewer for the stitched ad breaks by their account, so their token still asks
+    // for them. The token of a signed-out viewer does not; it is used when such a viewer may watch the recording
+    // in every quality it has up to 1080p, which is as far as a signed-out token goes.
+    async function withoutStitchedAds(response, operations, askSignedOut) {
+        try {
+            const answers = await response.clone().json();
+            const list = Array.isArray(answers) ? answers : [answers];
+            const stitched = list.filter(answer => pastBroadcastToken(answer)?.vod_ssai_options?.enabled);
+            if (!stitched.length) {
+                return response;
+            }
+            const signedOut = await (await askSignedOut(stitched.map(answer => operations[list.indexOf(answer)]))).json();
+            let exchanged = false;
+            stitched.forEach((answer, index) => {
+                const token = pastBroadcastToken(signedOut[index]);
+                const subscribersOnly = token?.authorization?.forbidden || token?.chansub?.restricted_bitrates?.length;
+                if (token && !token.vod_ssai_options?.enabled && !subscribersOnly) {
+                    answer.data.videoPlaybackAccessToken = signedOut[index].data.videoPlaybackAccessToken;
+                    exchanged = true;
+                }
+            });
+            return exchanged ? withAnswers(response, answers) : response;
+        } catch {
+            return response;
+        }
+    }
     function hookFetch() {
         const realFetch = window.fetch;
         window.realFetch = realFetch;
@@ -1407,7 +1467,11 @@
                 return realFetch.call(this, input, {...init, body: ''}, ...args);
             }
             let changed = false;
+            let pastBroadcast = false;
             for (const operation of operations) {
+                // A video's own page asks first from a script in its HTML, under the second name
+                pastBroadcast ||= operation?.variables?.isVod === true
+                    && ['PlaybackAccessToken', 'PlaybackAccessToken_Template'].includes(operation.operationName);
                 if (operation?.operationName !== 'PlaybackAccessToken' || isMiniPlayer(operation)) {
                     continue;
                 }
@@ -1417,8 +1481,28 @@
                     changed = true;
                 }
             }
-            return changed ? realFetch.call(this, input, {...init, body: JSON.stringify(parsed)}, ...args)
+            if (pastBroadcast) {
+                // Twitch stitches ad breaks into a past broadcast for the devices it picks by this ID, and serves
+                // the plain recording when the request for its access token has none.
+                headers.delete('x-device-id');
+                headers.delete('device-id');
+            }
+            let response = changed || pastBroadcast
+                ? realFetch.call(this, input, {...init, ...(pastBroadcast && {headers}), ...(changed && {body: JSON.stringify(parsed)})}, ...args)
                 : realFetch.apply(this, arguments);
+            if (pastBroadcast) {
+                response = withoutStitchedAds(await response, operations, tokenRequests => {
+                    const signedOut = new Headers(headers);
+                    for (const name of ['authorization', 'client-integrity', 'client-session-id']) {
+                        signedOut.delete(name);
+                    }
+                    return realFetch.call(window, 'https://gql.twitch.tv/gql', {method: 'POST', headers: signedOut, body: JSON.stringify(tokenRequests)});
+                });
+            }
+            if (operations.some(operation => operation?.operationName === 'VideoAdRequestDecline')) {
+                response = declineClientAds(await response, operations);
+            }
+            return response;
         };
     }
     function onContentLoaded() {

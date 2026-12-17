@@ -512,6 +512,147 @@ const cases = [
         },
     },
     {
+        // Twitch stitches ad breaks into a past broadcast for about half of all devices, picked by the device ID
+        // sent with the request for its access token. A request without one gets the plain recording.
+        name: 'asks for a past broadcast without the device ID that selects ads',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            fixture(page, gqlUrl, 'ok');
+            const token = variables => ({ operationName: 'PlaybackAccessToken', variables: { playerType: 'popout', ...variables } });
+            const pastBroadcast = token({ isLive: false, isVod: true, vodID: '123', login: '' });
+            const headers = json({ 'X-Device-Id': 'fixture-device', 'Authorization': 'fixture-authorization', 'Client-Id': 'fixture-client' });
+            const sent = () => page.evaluate('requests.at(-1)');
+
+            await page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json(pastBroadcast))}})`);
+            assert.equal(sent().headers['x-device-id'], undefined, 'the device ID is left out');
+            assert.equal(sent().headers.authorization, 'fixture-authorization', 'the viewer stays signed in');
+            assert.equal(sent().headers['client-id'], 'fixture-client');
+            assert.deepEqual(JSON.parse(sent().body), pastBroadcast, 'the request itself is unchanged');
+
+            await page.run(`fetch(new Request(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json([pastBroadcast]))}}))`);
+            assert.equal(sent().headers['x-device-id'], undefined, 'a Request object is handled the same way');
+            assert.equal(sent().headers.authorization, 'fixture-authorization');
+            assert.deepEqual(JSON.parse(sent().body), [pastBroadcast]);
+
+            // The player asks as the site player, which the script turns into the popout player as before.
+            const player = token({ isLive: false, isVod: true, vodID: '123', login: '', playerType: 'site' });
+            await page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json(player))}})`);
+            assert.equal(sent().headers['x-device-id'], undefined, 'the player\'s own request leaves the device ID out');
+            assert.equal(sent().headers.authorization, 'fixture-authorization');
+            assert.equal(JSON.parse(sent().body).variables.playerType, 'popout');
+
+            // A video's own page asks first from a script in its HTML, under a second name and header spelling.
+            const early = { ...pastBroadcast, operationName: 'PlaybackAccessToken_Template', query: 'query fixture' };
+            const earlyHeaders = json({ 'Device-ID': 'fixture-device', 'Client-Id': 'fixture-client' });
+            await page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${earlyHeaders}, body: ${json(json(early))}})`);
+            assert.equal(sent().headers['device-id'], undefined, "the page's early request leaves the device ID out too");
+            assert.equal(sent().headers['client-id'], 'fixture-client');
+            assert.deepEqual(JSON.parse(sent().body), early);
+
+            const live = token({ isLive: true, isVod: false, vodID: '', login: 'fixture' });
+            await page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json(live))}})`);
+            assert.equal(sent().headers['x-device-id'], 'fixture-device', 'a live stream keeps its device ID');
+            const unrelated = { operationName: 'UnrelatedOperation', variables: { isVod: true } };
+            await page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json(unrelated))}})`);
+            assert.equal(sent().headers['x-device-id'], 'fixture-device', 'other operations keep their device ID');
+        },
+    },
+    {
+        // A token that still asks for stitched ad breaks (a viewer picked by their account) is exchanged for the
+        // one Twitch gives a signed-out viewer, when that viewer may watch and gets the plain recording.
+        name: 'takes the signed-out token when a past broadcast still comes with ads',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const request = { operationName: 'PlaybackAccessToken', variables: { isLive: false, isVod: true, vodID: '123', login: '', playerType: 'popout' } };
+            const answer = (token, signature) => ({ data: { videoPlaybackAccessToken: { value: json(token), signature, __typename: 'PlaybackAccessToken' } } });
+            const ads = { vod_ssai_options: { enabled: true, ssai_options: { midrolls: true } } };
+            const mine = answer({ vod_id: 123, user_id: 7, authorization: { forbidden: false }, ...ads }, 'mine');
+            const plain = answer({ vod_id: 123, user_id: null, authorization: { forbidden: false } }, 'signed-out');
+            const headers = json({ 'X-Device-Id': 'fixture-device', 'Authorization': 'fixture-authorization',
+                'Client-Integrity': 'fixture-integrity', 'Client-Session-Id': 'fixture-session', 'Client-Id': 'fixture-client' });
+            const ask = body => page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: ${headers}, body: ${json(json(body))}})`);
+            const count = () => page.evaluate('requests.length');
+
+            fixture(page, gqlUrl, [json(mine), json([plain])]);
+            let before = count();
+            assert.equal(await (await ask(request)).text(), json(plain), 'the player gets the token without ad breaks');
+            assert.equal(count() - before, 2);
+            const second = page.evaluate('requests.at(-1)');
+            for (const name of ['authorization', 'client-integrity', 'client-session-id', 'x-device-id']) {
+                assert.equal(second.headers[name], undefined, `the signed-out request has no ${name}`);
+            }
+            assert.equal(second.headers['client-id'], 'fixture-client');
+            assert.deepEqual(JSON.parse(second.body), [request]);
+
+            const sibling = { data: { user: { id: 'fixture-user' } } };
+            fixture(page, gqlUrl, [json([sibling, mine]), json([plain])]);
+            assert.equal(await (await ask([{ operationName: 'UnrelatedOperation', variables: {} }, request])).text(), json([sibling, plain]));
+            assert.deepEqual(JSON.parse(page.evaluate('requests.at(-1).body')), [request], 'only the token is asked for again');
+
+            const unusable = [
+                ['a viewer who must be signed in keeps their own token', json([answer({ vod_id: 123, authorization: { forbidden: true } }, 'signed-out')])],
+                ['a signed-out token with ad breaks changes nothing', json([answer({ vod_id: 123, authorization: { forbidden: false }, ...ads }, 'signed-out')])],
+                ['a broadcast with qualities kept for subscribers keeps the viewer\'s own token',
+                    json([answer({ vod_id: 123, authorization: { forbidden: false }, chansub: { restricted_bitrates: ['chunked'] } }, 'signed-out')])],
+                ['an unreadable signed-out answer changes nothing', 'not json'],
+                ['a signed-out request that fails changes nothing', { networkError: 'offline' }],
+            ];
+            for (const [message, signedOut] of unusable) {
+                fixture(page, gqlUrl, [json(mine), signedOut]);
+                assert.equal(await (await ask(request)).text(), json(mine), message);
+            }
+
+            fixture(page, gqlUrl, [json(plain), 'a second request was made']);
+            before = count();
+            assert.equal(await (await ask(request)).text(), json(plain));
+            assert.equal(count() - before, 1, 'a token without ad breaks needs no second request');
+        },
+    },
+    {
+        // Past broadcasts get their ads from the page: the player asks Twitch whether it may show one, then
+        // shows the break over the video. The answer the player reads must be that it may not.
+        name: 'declines the ad breaks the page asks Twitch for',
+        async run(source, path) {
+            const page = loadScript(source, path);
+            const permission = { operationName: 'VideoAdRequestDecline', variables: { context: { rollType: 'PREROLL' } } };
+            const allowed = () => ({ data: { adContext: { id: 'fixture', radToken: 'fixture-token',
+                declineState: { reason: null, shouldDecline: false, __typename: 'AdContextDeclineState' }, __typename: 'AdContext' } } });
+            const ask = body => page.run(`fetch(${json(gqlUrl)}, {method: 'POST', headers: {}, body: ${json(json(body))}})`);
+
+            fixture(page, gqlUrl, json(allowed()), { status: 200, headers: { 'content-type': 'application/json' } });
+            const single = await ask(permission);
+            assert.equal(single.status, 200);
+            assert.equal(single.headers.get('content-type'), 'application/json');
+            const answer = await single.json();
+            assert.equal(answer.data.adContext.declineState.shouldDecline, true, 'the player is told not to show the break');
+            assert.ok(answer.data.adContext.declineState.reason, 'the player only declines when it is given a reason');
+            assert.equal(answer.data.adContext.radToken, 'fixture-token', 'the rest of the answer is unchanged');
+            assert.deepEqual(JSON.parse(page.evaluate('requests.at(-1).body')), permission, 'the request reaches Twitch unchanged');
+
+            const sibling = { data: { user: { id: 'fixture-user' } } };
+            fixture(page, gqlUrl, json([sibling, allowed()]));
+            const batch = await (await ask([{ operationName: 'UnrelatedOperation', variables: {} }, permission])).json();
+            assert.equal(json(batch[0]), json(sibling), 'a sibling answer in the same batch is unchanged');
+            assert.equal(batch[1].data.adContext.declineState.shouldDecline, true);
+            assert.ok(batch[1].data.adContext.declineState.reason);
+
+            const refused = allowed();
+            refused.data.adContext.declineState = { reason: 'reason_fixture', shouldDecline: true, __typename: 'AdContextDeclineState' };
+            fixture(page, gqlUrl, json(refused));
+            assert.equal(await (await ask(permission)).text(), json(refused), "Twitch's own refusal keeps its reason");
+
+            for (const unusable of ['not json', json({ errors: [{ message: 'service error' }], data: { adContext: null } })]) {
+                fixture(page, gqlUrl, unusable, { status: 200 });
+                assert.equal(await (await ask(permission)).text(), unusable, 'an answer with nothing to decline passes through');
+            }
+            fixture(page, gqlUrl, json(allowed()));
+            assert.equal(await (await ask({ operationName: 'UnrelatedOperation', variables: {} })).text(), json(allowed()),
+                'other operations keep their answers');
+            fixture(page, gqlUrl, '', { networkError: 'offline' });
+            assert.deepEqual(await outcome(ask(permission)), { state: 'rejected', message: 'offline' });
+        },
+    },
+    {
         name: 'handles relative playlist variants and preserves an unchanged response',
         async run(source, path) {
             const page = loadScript(source, path);
